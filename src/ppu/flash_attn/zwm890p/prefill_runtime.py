@@ -26,6 +26,11 @@ def _extension(device):
     return _launch.build(device)
 
 
+@lru_cache(maxsize=None)
+def _compute_units(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
 # Reusable V-prep budget for Direct-K (2 GiB default; K uses 0 B via AIU direct
 # paging, so 2 GiB covers B=32x128K / B=64x64K at Hkv=2 or B=64x128K at Hkv=1
 # in a single global-LPT pass while preventing multi-tens-of-GiB spikes).
@@ -41,9 +46,13 @@ def _head_group(query_heads, kv_heads):
     return 2 if ratio % 2 == 0 else 1
 
 
-def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k, *, query_heads=0, kv_heads=0, page_size=0):
+def _default_splits(
+    tokens, requests, max_seqlen_q, max_seqlen_k, *,
+    query_heads=0, kv_heads=0, page_size=0, compute_units=39,
+):
     """Select a wave-aware Split-KV count from graph-static shape bounds."""
     prefix = max_seqlen_k - max_seqlen_q
+    wave2 = 2 * compute_units
     if requests == 1 and (query_heads, kv_heads) == (32, 2) and page_size >= 0:
         if 32 <= max_seqlen_q <= 256:
             return 2 if prefix <= 32 * 1024 else 12
@@ -55,7 +64,7 @@ def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k, *, query_heads
         if max_seqlen_q == 512 and prefix <= 32 * 1024:
             return 3
         ctas = (tokens * query_heads + 127) // 128
-        return min(12, (78 + ctas - 1) // ctas)
+        return min(12, (wave2 + ctas - 1) // ctas)
     if (requests == 8 and (query_heads, kv_heads) == (6, 1)
             and tokens == requests * max_seqlen_q):
         if max_seqlen_q == 512 and prefix >= 64 * 1024:
@@ -69,19 +78,19 @@ def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k, *, query_heads
         uniform_q = max_seqlen_q >= 32 and tokens == requests * max_seqlen_q
         if (query_heads, kv_heads) == (6, 1):
             ctas = (tokens * 6 + 127) // 128 + (0 if uniform_q or requests <= 1 else requests)
-            wave = 78
+            wave = wave2
         else:
             hg = _head_group(query_heads, kv_heads)
             q_blks = (tokens + 31) // 32 + (0 if uniform_q or requests <= 1 else requests)
             ctas = max(1, q_blks * (query_heads // hg))
-            wave = 39 if hg > 4 else 78
+            wave = compute_units if hg > 4 else wave2
         if ctas < 2 * wave:
             target = 3 * wave if (prefix > 32 * 1024 and ctas <= wave) else 2 * wave
             return min(12, max(2, (target + ctas - 1) // ctas))
     if requests == 1 or max_seqlen_q > 16:
         return 1
     query_blocks = (tokens + 31) // 32 + requests
-    waves = (156 + query_blocks // 2) // query_blocks
+    waves = (2 * wave2 + query_blocks // 2) // query_blocks
     splits = min(waves, 8) if waves >= 4 else 1
     return max(splits, min((max_seqlen_k + 16383) // 16384, 8))
 
@@ -198,11 +207,13 @@ def forward(
         )
         return out, None
 
+    compute_units = _compute_units(q.device)
     automatic_splits = num_splits == 0
     if automatic_splits:
         num_splits = _default_splits(
             q.shape[0], requests, max_seqlen_q, max_seqlen_k,
             query_heads=q.shape[1], kv_heads=kv_heads, page_size=page_size,
+            compute_units=compute_units,
         )
     extension = _extension(q.device)
     max_pages = (max_seqlen_k + 63) // 64
@@ -229,8 +240,9 @@ def forward(
             uniform_q = q.shape[0] == max_seqlen_q * requests
             q_blks = (q.shape[0] + 31) // 32 + (0 if uniform_q or requests <= 1 else requests)
             ctas = q_blks * 2
-            if ctas < 156:
-                target = 234 if (prefix > 32 * 1024 and ctas <= 78) else 156
+            wave2 = 2 * compute_units
+            if ctas < 2 * wave2:
+                target = 3 * wave2 if (prefix > 32 * 1024 and ctas <= wave2) else 2 * wave2
                 num_splits = min(10, max(2, (target + ctas - 1) // ctas))
 
     heads6_b16_split = (

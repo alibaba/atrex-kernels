@@ -1259,7 +1259,8 @@ void prep_kv(torch::Tensor key_cache, torch::Tensor value_cache, torch::Tensor b
   const int bt_stride = (int)block_table.stride(0);
   auto stream = at::cuda::getCurrentCUDAStream();
   const int kv_heads = (int)key_cache.size(2);
-  dim3 grid(312, n_req * kv_heads);
+  const int prep_blocks = 8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  dim3 grid(prep_blocks, n_req * kv_heads);
   auto kernel = kv_heads == 1 ? atrex_ppu_prep_raw<false> : atrex_ppu_prep_raw<true>;
   kernel<<<grid, NTHREADS, 0, stream>>>(
       reinterpret_cast<const unsigned char*>(key_cache.data_ptr()),
@@ -1382,7 +1383,8 @@ void attn(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tens
 void prep_v_direct_k(torch::Tensor value_cache, torch::Tensor block_table,
                      torch::Tensor seq_lens, torch::Tensor v_fp8, int64_t max_pages) {
   const int kv_heads = (int)value_cache.size(2);
-  const dim3 grid(312, block_table.size(0) * kv_heads);
+  const int prep_blocks = 8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const dim3 grid(prep_blocks, block_table.size(0) * kv_heads);
   const auto kernel = kv_heads == 1 ? atrex_ppu_prep_raw<false, true> : atrex_ppu_prep_raw<true, true>;
   kernel<<<grid, NTHREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
       nullptr, reinterpret_cast<const unsigned char*>(value_cache.data_ptr()),

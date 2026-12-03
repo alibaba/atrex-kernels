@@ -44,9 +44,9 @@ def validate(call, *, common_validated=False):
         raise NotImplementedError("PPU decode supports integer GQA ratios from 1 to 16")
     if query not in range(1, 6) or not 0 < batch <= 992 or not batch <= q.shape[0] <= batch * query:
         raise NotImplementedError("PPU decode supports nonempty Q1-Q5 requests and batch <= 992")
-    if not common_validated and (
-        lengths is None or lengths.shape != (batch,) or table.ndim != 2 or table.shape[0] != batch
-    ):
+    if lengths is None or (not common_validated and (
+        lengths.shape != (batch,) or table.ndim != 2 or table.shape[0] != batch
+    )):
         raise ValueError("Inconsistent PPU decode sequence metadata")
     if not offsets.is_contiguous() or not lengths.is_contiguous() or (
         not common_validated and table.stride(-1) != 1

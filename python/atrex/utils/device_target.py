@@ -17,9 +17,8 @@ class DeviceTarget:
 
 
 _PPU_PRODUCT_ARCH = {
-    # Exact product names; retain the product identity for operator dispatch.
+    # Verified on Agate ZW-M890P. Extend only with exact observed product names.
     "ZW-M890P": "zwm890p",
-    "ZW-M890L": "zwm890l",
 }
 
 

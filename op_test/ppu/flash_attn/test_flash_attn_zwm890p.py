@@ -1,4 +1,4 @@
-"""Shared ZW-M890P/ZW-M890L prefill and direct-paged FP8 decode contracts."""
+"""Shared ZW-M890P prefill and direct-paged FP8 decode contracts."""
 
 import pytest
 import torch
@@ -14,7 +14,7 @@ def require_target():
 
     target = detect_device_target()
     assert target.family == "alibaba_ppu"
-    assert target.arch in ("zwm890p", "zwm890l")
+    assert target.arch == "zwm890p"
 
 
 def _case(page_size, q_lens, kv_lens, *, contiguous=False):
@@ -29,6 +29,7 @@ def _case(page_size, q_lens, kv_lens, *, contiguous=False):
 
 def test_public_eligibility_and_fail_fast():
     from atrex import can_use_flash_attn_varlen_func, flash_attn_varlen_func
+    from atrex.src.ppu.flash_attn.zwm890p import decode_runtime, launch
 
     case = _case(64, [65, 3], [257, 513])
     for version in (2, 3):
@@ -41,6 +42,18 @@ def test_public_eligibility_and_fail_fast():
         assert not can_use_flash_attn_varlen_func(**kwargs)
         with pytest.raises((NotImplementedError, ValueError), match=match):
             flash_attn_varlen_func(**kwargs)
+    short_case = _case(64, [1, 3], [257, 513])
+    null_seq = dict(short_case, seqused_k=None)
+    assert not can_use_flash_attn_varlen_func(**null_seq)
+    with pytest.raises(ValueError):
+        flash_attn_varlen_func(**null_seq)
+    norm_null = launch._normalized_call(dict(
+        null_seq, causal=True, window_size=(-1, -1), softcap=0.0,
+        logits_soft_cap=None, s_aux=None, return_softmax_lse=False,
+        softmax_scale=None, out=None, num_splits=0, fa_version=3,
+    ))
+    with pytest.raises(ValueError, match="metadata"):
+        decode_runtime.validate(norm_null, common_validated=True)
     for bad_out in (
         torch.empty_like(case["q"]),
         torch.empty(
