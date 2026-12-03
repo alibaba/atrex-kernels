@@ -38,10 +38,10 @@ def validate(call, *, common_validated=False):
         raise NotImplementedError("PPU decode requires matching FP8 E4M3 Q/K/V")
     page_size, kv_heads = k.shape[1:3]
     query_heads = q.shape[1]
-    if page_size not in (64, 128, 256):
-        raise NotImplementedError("PPU decode supports page sizes 64, 128, and 256")
-    if kv_heads <= 0 or query_heads not in (6 * kv_heads, 8 * kv_heads, 12 * kv_heads, 16 * kv_heads):
-        raise NotImplementedError("PPU decode supports GQA=6, 8, 12, or 16")
+    if page_size < 64 or (page_size & (page_size - 1)) != 0:
+        raise NotImplementedError("PPU decode supports power-of-two page sizes >= 64")
+    if kv_heads <= 0 or query_heads % kv_heads != 0 or not 1 <= query_heads // kv_heads <= 16:
+        raise NotImplementedError("PPU decode supports integer GQA ratios from 1 to 16")
     if query not in range(1, 6) or not 0 < batch <= 992 or not batch <= q.shape[0] <= batch * query:
         raise NotImplementedError("PPU decode supports nonempty Q1-Q5 requests and batch <= 992")
     if not common_validated and (
@@ -132,33 +132,30 @@ def _forward_validated(
         library = decode_build.load_library(variant, device)
     if out is None:
         out = torch.empty(q.shape, device=device, dtype=torch.bfloat16)
-    if num_splits == 0 and (query_heads, kv_heads, page_size) == (32, 2, 64) and max_seqlen_k >= 16 * 1024:
-        if batch == 1 and total == max_seqlen_q and max_seqlen_q in (1, 4):
-            # The batch-one grid has only two KV heads. More static shards
-            # expose enough CTAs without running a device-side scheduling pass.
-            short_history = max_seqlen_k <= 16 * 1024
-            if max_seqlen_q == 1:
-                num_splits = 64 if short_history else 96
-            else:
-                num_splits = 48 if short_history else 64
-        elif max_seqlen_q == 1 and 2 <= batch <= 16:
-            num_splits = max(4, min(32, 96 // batch))
+    kv_groups = batch * kv_heads
     if num_splits == 0 and (query_heads, kv_heads, page_size) == (24, 2, 256) and max_seqlen_k >= 1024:
         if batch == 1 and total == max_seqlen_q:
             if max_seqlen_q == 1:
                 num_splits = 32 if max_seqlen_k <= 8 * 1024 else (64 if max_seqlen_k <= 32 * 1024 else 96)
             elif max_seqlen_q == 4:
-                if max_seqlen_k <= 8 * 1024:
-                    num_splits = 32
-                else:
-                    num_splits = 48 if max_seqlen_k <= 16 * 1024 else 64
+                num_splits = 32 if max_seqlen_k <= 8 * 1024 else (48 if max_seqlen_k <= 16 * 1024 else 64)
         elif batch == 8 and max_seqlen_q == 1:
             num_splits = 4 if max_seqlen_k <= 2 * 1024 else 12
+    elif num_splits == 0 and max_seqlen_k >= 16 * 1024:
+        if batch == 1 and total == max_seqlen_q and max_seqlen_q in (1, 4) and kv_heads <= 4:
+            short_history = max_seqlen_k <= 16 * 1024
+            scale = max(1, kv_heads // 2)
+            if max_seqlen_q == 1:
+                num_splits = (64 if short_history else 96) // scale
+            else:
+                num_splits = (48 if short_history else 64) // scale
+        elif max_seqlen_q == 1 and 2 <= kv_groups <= 32:
+            num_splits = max(4, min(32, 192 // kv_groups))
     selected_splits = num_splits
     if not selected_splits:
         wide_air_plan = (
-            max_seqlen_q == 1 and (query_heads, kv_heads, page_size) == (24, 2, 256)
-            and batch == 64 and 16 * 1024 <= table_capacity <= 1024 * 1024
+            max_seqlen_q == 1 and query_heads == 12 * kv_heads and kv_heads == 2
+            and page_size >= 256 and batch == 64 and 16 * 1024 <= table_capacity <= 1024 * 1024
         )
         selected_splits = 64 if wide_air_plan else 32
     table_width = page_table.shape[1]

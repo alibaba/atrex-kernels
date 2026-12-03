@@ -801,8 +801,11 @@ void launch_attn_general(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_f
   else if (group % 6 == 0)
     launch_attn_head_group<6>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out,
         o_part, max_pages, nblk, nsplit, kv_heads, descales, softmax_scale);
-  else
+  else if (group % 2 == 0)
     launch_attn_head_group<2>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out,
+        o_part, max_pages, nblk, nsplit, kv_heads, descales, softmax_scale);
+  else
+    launch_attn_head_group<1>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out,
         o_part, max_pages, nblk, nsplit, kv_heads, descales, softmax_scale);
 }
 
@@ -835,47 +838,44 @@ void attn_general_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v
     launch_attn_head_group<6, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
         descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
         softmax_scale, raw);
-  else
+  else if (group % 2 == 0)
     launch_attn_head_group<2, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
         descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
         softmax_scale, raw);
-}
-
-void attn_air_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
-                        torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
-                        torch::Tensor out, torch::Tensor partial, int64_t nsplit,
-                        torch::Tensor descales, double softmax_scale, bool compact) {
-  const RawPrefillCache raw{block_table.data_ptr<int>(), k.stride(0),
-      static_cast<int>(block_table.stride(0)), static_cast<unsigned int>(k.size(0)),
-      static_cast<int>(k.size(1) / PAGE), nullptr};
-  const auto launch = compact ? launch_attn_head_group<2, 6, true, false, true> :
-                                launch_attn_head_group<4, 6, true, false, true>;
-  launch(q, k, v, descales, descales, cu_q, seq_lens, out, partial,
-         0, 0, nsplit, 1, descales, softmax_scale, raw);
+  else
+    launch_attn_head_group<1, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
 }
 
 void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                     torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                     torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
-                    int64_t kv_heads, torch::Tensor descales, double softmax_scale) {
+                    int64_t kv_heads, torch::Tensor descales, double softmax_scale,
+                    bool compact) {
   TORCH_CHECK(((reinterpret_cast<uintptr_t>(k.data_ptr()) |
                 reinterpret_cast<uintptr_t>(v.data_ptr())) & 127) == 0,
               "direct-KV requires 128-byte-aligned key and value pages");
-  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, 0);
+  torch::Tensor order = compact ? torch::Tensor() : build_lpt_request_order(cu_q, seq_lens, 0);
   const RawPrefillCache raw{block_table.data_ptr<int>(), k.stride(0),
       static_cast<int>(block_table.stride(0)), static_cast<unsigned int>(k.size(0)),
       static_cast<int>(k.size(1) / PAGE), order.defined() ? order.data_ptr<int>() : nullptr};
   const int group = q.size(1) / kv_heads;
-  if (q.size(1) == 6 && kv_heads == 1)
-    launch_attn_head_group<4, 6, true, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
-        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
-  else if (group % 4 == 0)
+  if (q.size(1) == 6 && kv_heads == 1) {
+    const auto launch = compact ? launch_attn_head_group<2, 6, true, false, true> :
+                                  launch_attn_head_group<4, 6, true, false, true>;
+    launch(q, k, v, descales, descales, cu_q, seq_lens,
+           out, partial, 0, compact ? 0 : nblk, nsplit, kv_heads, descales, softmax_scale, raw);
+  } else if (group % 4 == 0)
     launch_attn_head_group<4, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
         out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
   else if (group % 6 == 0)
     launch_attn_head_group<6, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
         out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
-  else
+  else if (group % 2 == 0)
     launch_attn_head_group<2, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
+  else
+    launch_attn_head_group<1, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
         out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
 }

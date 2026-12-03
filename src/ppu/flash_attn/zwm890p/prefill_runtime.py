@@ -32,8 +32,17 @@ def _extension(device):
 _PREP_WORKSPACE_BYTES = int(os.environ.get("ATREX_PPU_PREFILL_WORKSPACE_BYTES", 2 * 1024**3))
 
 
+def _head_group(query_heads, kv_heads):
+    ratio = query_heads // kv_heads
+    if ratio % 4 == 0:
+        return 4
+    if ratio % 6 == 0:
+        return 6
+    return 2 if ratio % 2 == 0 else 1
+
+
 def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k, *, query_heads=0, kv_heads=0, page_size=0):
-    """Select a launch policy from graph-static shape bounds."""
+    """Select a wave-aware Split-KV count from graph-static shape bounds."""
     prefix = max_seqlen_k - max_seqlen_q
     if requests == 1 and (query_heads, kv_heads) == (32, 2) and page_size >= 0:
         if 32 <= max_seqlen_q <= 256:
@@ -53,19 +62,18 @@ def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k, *, query_heads
             return 2
         if 64 <= max_seqlen_q <= 128 and prefix >= 16 * 1024:
             return 2 if max_seqlen_q == 64 else 3
-    if (query_heads > 0 and kv_heads > 0 and 32 <= max_seqlen_q <= 512
+    if (query_heads > 0 and kv_heads > 0 and 1 <= max_seqlen_q <= 512
             and prefix >= 16 * 1024
             and (max_seqlen_q <= 256 or tokens == requests * max_seqlen_q)
-            and (query_heads, kv_heads) != (8, 1)):
-        uniform_q = tokens == requests * max_seqlen_q
+            and not ((query_heads, kv_heads) == (8, 1) and max_seqlen_q >= 32)):
+        uniform_q = max_seqlen_q >= 32 and tokens == requests * max_seqlen_q
         if (query_heads, kv_heads) == (6, 1):
             ctas = (tokens * 6 + 127) // 128 + (0 if uniform_q or requests <= 1 else requests)
             wave = 78
         else:
-            ratio = query_heads // kv_heads
-            hg = 4 if ratio % 4 == 0 else (6 if ratio % 6 == 0 else 2)
+            hg = _head_group(query_heads, kv_heads)
             q_blks = (tokens + 31) // 32 + (0 if uniform_q or requests <= 1 else requests)
-            ctas = q_blks * (query_heads // hg)
+            ctas = max(1, q_blks * (query_heads // hg))
             wave = 39 if hg > 4 else 78
         if ctas < 2 * wave:
             target = 3 * wave if (prefix > 32 * 1024 and ctas <= wave) else 2 * wave
@@ -161,24 +169,27 @@ def forward(
         out.zero_()
         return out, None
 
+    page_size, kv_heads = k.shape[1], k.shape[2]
+    kv_groups = requests * kv_heads
     scale_value = 0.0625 if softmax_scale is None else float(softmax_scale)
     if (num_splits == 0 and max_seqlen_q == 16 and q.shape[0] == 16 * requests
-            and 1 <= requests <= 128 and q.shape[1] == 32 and k.shape[1:3] == (64, 2)
+            and 1 <= kv_groups <= 256 and q.shape[1] == 16 * kv_heads
+            and page_size >= 64 and (page_size & (page_size - 1)) == 0
             and max_seqlen_k >= 16 * 1024 and scale_value == 0.0625
             and q.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0
             and q_descale is None and k_descale is None and v_descale is None):
         from .decode_runtime import _forward_validated
 
-        if requests == 1:
+        if kv_groups <= 2:
             splits = 19
-        elif requests == 8:
+        elif kv_groups == 16:
             splits = 2 if max_seqlen_k <= 32 * 1024 + 16 else 12
-        elif requests in (64, 128):
+        elif kv_groups in (128, 256):
             splits = 1 if max_seqlen_k <= 32 * 1024 + 16 else 3
         elif max_seqlen_k <= 32 * 1024 + 16:
-            splits = min(19, max(1, 38 // (requests * 2)))
+            splits = min(19, max(1, 38 // kv_groups))
         else:
-            splits = min(19, max(3, 192 // (requests * 2)))
+            splits = min(19, max(3, 192 // kv_groups))
         if splits == 1:
             out.zero_()
         out = _forward_validated(
@@ -191,11 +202,10 @@ def forward(
     if automatic_splits:
         num_splits = _default_splits(
             q.shape[0], requests, max_seqlen_q, max_seqlen_k,
-            query_heads=q.shape[1], kv_heads=k.shape[2], page_size=k.shape[1],
+            query_heads=q.shape[1], kv_heads=kv_heads, page_size=page_size,
         )
     extension = _extension(q.device)
     max_pages = (max_seqlen_k + 63) // 64
-    kv_heads = k.shape[2]
     scales = (q_descale, k_descale, v_descale)
     scaled = any(scale is not None for scale in scales)
     descale_shape = (3, requests, kv_heads) if scaled else (0,)
@@ -208,23 +218,10 @@ def forward(
     unit_scale_fast = (
         heads in ((8, 1), (32, 2)) and not scaled and scale_value == 0.0625
     )
-    direct_q128 = 32 <= max_seqlen_q <= 256 and (
-        (heads == (32, 2) and (1 <= requests <= 128 or single_auto))
-        or (heads == (8, 1) and (requests == 8 or (single_auto and prefix >= 64 * 1024)))
-        or (heads == (8, 1) and automatic_splits and prefix >= 16 * 1024)
-    )
-    direct_q512 = 256 < max_seqlen_q <= 2048 and (
-        (heads == (32, 2) and (requests <= 16 or single_auto))
-        or (heads == (8, 1) and prefix >= 16 * 1024 and (requests <= 16 or single_auto)
-            and (max_seqlen_q > 512 or prefix >= 64 * 1024))
-    )
-    fast_chunked = (
-        (direct_q128 or direct_q512) and aligned_128
-        and max_seqlen_k >= 16 * 1024 and (num_splits == 1 or single_auto or automatic_splits)
-    )
-    if fast_chunked and heads == (8, 1) and automatic_splits:
-        if single_auto:
-            num_splits = 10 if 32 <= max_seqlen_q <= 256 else (3 if max_seqlen_q <= 512 else 1)
+
+    if aligned_128 and heads == (8, 1) and automatic_splits and max_seqlen_k >= 16 * 1024:
+        if single_auto and 32 <= max_seqlen_q <= 2048 and prefix >= (64 * 1024 if max_seqlen_q <= 512 else 16 * 1024):
+            num_splits = 10 if max_seqlen_q <= 256 else (3 if max_seqlen_q <= 512 else 1)
         elif (32 <= max_seqlen_q <= 256 and requests == 8
               and q.shape[0] == max_seqlen_q * requests and prefix >= 64 * 1024):
             num_splits = 6
@@ -235,23 +232,23 @@ def forward(
             if ctas < 156:
                 target = 234 if (prefix > 32 * 1024 and ctas <= 78) else 156
                 num_splits = min(10, max(2, (target + ctas - 1) // ctas))
-    num_splits = min(num_splits, max(1, max_pages))
 
-    air_b16_split = (
+    heads6_b16_split = (
         requests == 16 and max_seqlen_q == 128 and prefix >= 16 * 1024
         and out.data_ptr() % 16 == 0
     )
-    air_short_paged = (
-        automatic_splits and heads == (6, 1) and k.shape[1] == 64
+    heads6_short_paged = (
+        automatic_splits and heads == (6, 1) and page_size == 64
         and q.shape[0] == requests * max_seqlen_q
-        and (air_b16_split or (requests == 8 and 64 <= max_seqlen_q <= 128 and prefix >= 16 * 1024))
+        and (heads6_b16_split or (requests == 8 and 64 <= max_seqlen_q <= 128 and prefix >= 16 * 1024))
         and aligned_128
     )
-    compact_air = air_short_paged and requests == 8 and 64 < max_seqlen_q <= 96
-    if compact_air:
+    compact_heads6 = heads6_short_paged and requests == 8 and 64 < max_seqlen_q <= 96
+    if compact_heads6:
         num_splits = 2
-    elif air_short_paged and air_b16_split:
+    elif heads6_short_paged and heads6_b16_split:
         num_splits = 3
+    num_splits = min(num_splits, max(1, max_pages))
 
     partial = torch.empty(
         num_splits * q.shape[0] * q.shape[1] * 272 if num_splits > 1 else 0,
@@ -262,30 +259,17 @@ def forward(
     if num_splits == 1:
         out.zero_()
 
-    if air_short_paged:
-        extension.attn_air_direct_kv(
-            q, k, v, page_table, cu_seqlens_q, seqused_k, out,
-            partial, num_splits, descales, scale_value, compact_air,
-        )
-        if num_splits > 1:
-            extension.combine(partial, out, num_splits, cu_seqlens_q)
-        return out, None
-
     key_view, virtual_stride, subpages = _page_view(k)
     value_view = _page_view(v)[0]
     req_v_bytes = kv_heads * max_pages * 16384
     packed_pages = requests * kv_heads * max_pages
     packed_bytes = requests * req_v_bytes
 
-    # Number of CTAs reusing each 64-token V page per request: when <= 8 on
-    # high-batch calls, skipping V-prep (0 B Direct-KV) beats V-prep on both
-    # latency and memory; when > 8 (e.g. long Q or GQA>=16 with Q>=128),
-    # transposed V amortizes across 16..1600+ CTAs and reaches 44-50% MFU.
     if heads == (6, 1):
         v_cta_reuse = (max_seqlen_q * 6 + 127) // 128
     else:
         ratio = q.shape[1] // kv_heads
-        hg = 4 if ratio % 4 == 0 else (6 if ratio % 6 == 0 else 2)
+        hg = _head_group(q.shape[1], kv_heads)
         v_cta_reuse = ((max_seqlen_q + 31) // 32) * (ratio // hg)
 
     low_reuse_high_batch = (
@@ -294,11 +278,11 @@ def forward(
     )
     single_req_exceeds_budget = req_v_bytes > _PREP_WORKSPACE_BYTES
 
-    if aligned_128 and (low_reuse_high_batch or single_req_exceeds_budget):
+    if aligned_128 and (heads6_short_paged or low_reuse_high_batch or single_req_exceeds_budget):
         full_blocks = row_blocks + requests
         extension.attn_direct_kv(
             q, k, v, page_table, cu_seqlens_q, seqused_k, out,
-            partial, full_blocks, num_splits, kv_heads, descales, scale_value,
+            partial, full_blocks, num_splits, kv_heads, descales, scale_value, compact_heads6,
         )
         if num_splits > 1:
             extension.combine(partial, out, num_splits, cu_seqlens_q)
@@ -306,8 +290,6 @@ def forward(
 
     remapped_table = _remap_block_table(page_table, virtual_stride, subpages)
 
-    # High-reuse batches exceeding _PREP_WORKSPACE_BYTES reuse a single bounded
-    # packed_v buffer across zero-copy request slices (no host planner/DP needed).
     if aligned_128 and packed_bytes > _PREP_WORKSPACE_BYTES and requests > 1:
         step = max(1, _PREP_WORKSPACE_BYTES // req_v_bytes)
         packed_v = torch.empty(step * req_v_bytes, dtype=torch.uint8, device=q.device)
@@ -342,9 +324,9 @@ def forward(
                 extension.combine(partial, out, num_splits, cu_seqlens_q)
             return out, None
 
-    full_q_tiles = max_seqlen_q % 32 == 0 and q.shape[0] == max_seqlen_q * requests and (
-        (fast_chunked and unit_scale_fast and k.shape[1] == 64)
-        or (heads == (32, 2) and max_seqlen_q == 512 and not scaled and scale_value == 0.0625)
+    full_q_tiles = (
+        max_seqlen_q % 32 == 0 and q.shape[0] == max_seqlen_q * requests
+        and unit_scale_fast and page_size == 64 and 32 <= max_seqlen_q <= 2048
     )
     if full_q_tiles:
         query_blocks = q.shape[0] // 32

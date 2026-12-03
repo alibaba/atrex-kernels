@@ -1349,30 +1349,6 @@ void combine(torch::Tensor o_part, torch::Tensor out, int64_t nsplit, torch::Ten
 }
 
 
-const std::vector<int64_t>& launch_resources() {
-  static const std::vector<int64_t> resources = []() {
-    int device = 0;
-    cudaDeviceProp properties;
-    cudaFuncAttributes attributes;
-    int active_blocks = 0;
-    const int shared_bytes = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
-    TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
-    TORCH_CHECK(cudaGetDeviceProperties(&properties, device) == cudaSuccess, "device properties failed");
-    TORCH_CHECK(cudaFuncSetAttribute(atrex_ppu_attn<1, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) == cudaSuccess, "dynamic shared configuration failed");
-    TORCH_CHECK(cudaFuncGetAttributes(&attributes, atrex_ppu_attn<1, true, 2>) == cudaSuccess, "kernel attributes failed");
-    TORCH_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, atrex_ppu_attn<1, true, 2>, NTHREADS, shared_bytes) == cudaSuccess, "occupancy query failed");
-    return std::vector<int64_t>{active_blocks, properties.multiProcessorCount, attributes.numRegs, static_cast<int64_t>(attributes.localSizeBytes), shared_bytes};
-  }();
-  return resources;
-}
-
-std::vector<int64_t> launch_plan(int64_t query_length, int64_t kv_length) {
-  const auto& resources = launch_resources();
-  std::vector<int64_t> result{1};
-  result.insert(result.end(), resources.begin(), resources.end());
-  return result;
-}
-
 void launch_attn_general(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tensor kscale,
           torch::Tensor vamax, torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
           torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit,
@@ -1471,23 +1447,17 @@ void attn_general_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v
                            int64_t nblk, int64_t nsplit, int64_t kv_heads,
                            torch::Tensor descales, double softmax_scale);
 
-void attn_air_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
-                        torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
-                        torch::Tensor out, torch::Tensor partial, int64_t nsplit,
-                        torch::Tensor descales, double softmax_scale, bool compact);
-
 void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                     torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                     torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
-                    int64_t kv_heads, torch::Tensor descales, double softmax_scale);
+                    int64_t kv_heads, torch::Tensor descales, double softmax_scale,
+                    bool compact = false);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("launch_plan", &launch_plan);
   m.def("prep_kv", &prep_kv);
   m.def("prep_v_direct_k", &prep_v_direct_k);
   m.def("attn_direct_k", &attn_direct_k);
   m.def("attn_general_direct_k", &attn_general_direct_k);
-  m.def("attn_air_direct_kv", &attn_air_direct_kv);
   m.def("attn_direct_kv", &attn_direct_kv);
   m.def("attn", &attn);
   m.def("combine", &combine);

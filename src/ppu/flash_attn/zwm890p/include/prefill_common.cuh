@@ -558,14 +558,6 @@ __device__ __forceinline__ void perm_raw_prefill_value_pair(
   second[3] = __byte_perm(upper[2], upper[3], 0x7531);
 }
 
-template <int Part>
-__device__ __forceinline__ void load_raw_prefill_value_pair(
-    u32 (&first)[4], u32 (&second)[4], const unsigned char* values, int pair) {
-  u32 lower[4], upper[4];
-  issue_raw_prefill_value_loads<Part>(lower, upper, values, pair);
-  perm_raw_prefill_value_pair(first, second, lower, upper);
-}
-
 // V^T (E4M3 bytes), split-load form. An earlier layout used one 16 B block
 //   v8_off(DP, KB) = ((DP*8) + (KB ^ ((DP&1)*4))) * 16,   half = ((d>>1)&1)*8
 // and read it with a single b32x4. That is the load profile v53 measured as a TRAP: at IDENTICAL

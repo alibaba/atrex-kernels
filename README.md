@@ -71,7 +71,8 @@ previous ATREX revision is the rollback path. The NVIDIA package requires
 `flash-attn` distribution alongside it because both provide `flash_attn`.
 
 ZW-M890P and ZW-M890L prefill support contiguous D256 FP8 E4M3 Q, FP8 E4M3
-paged K/V with page sizes divisible by 64, and positive even GQA ratios.
+paged K/V with page sizes divisible by 64, and positive integer GQA ratios
+(`num_q_heads % num_kv_heads == 0`, including MHA 1:1 and odd/even GQA).
 They consume optional FP32 `[batch,num_kv_heads]` descales on every call and
 replay. Q, K/V, and a caller-provided BF16 output require 8-, 16-, and 16-byte
 alignment, respectively.
@@ -87,8 +88,10 @@ that are 16-byte aligned but not 128-byte aligned retain the `prep_kv` fallback.
 Serving KV capacity, output, and Split-KV partials are separate allocations.
 
 ZW-M890P and ZW-M890L direct-paged decode use the same API with FA3, FP8 E4M3 inputs,
-BF16 output, causal full-window attention, head dimension 256, GQA 6/8/12/16,
-page sizes 64/128/256, and maximum query lengths 1 through 5. FP32 descales have
+BF16 output, causal full-window attention, head dimension 256, integer GQA ratios
+1 through 16, power-of-two page sizes >= 64, and maximum query lengths 1 through 5
+(with short-Q calls outside those GQA or page-size bounds falling back to native
+prefill when its contract matches). FP32 descales have
 shape `[batch,num_kv_heads]` (omitted means one); LSE is not supported.
 All decode paths accept `num_splits=0..32`, without a minimum KV length for
 automatic splitting. Ineligible short-Q calls use the native

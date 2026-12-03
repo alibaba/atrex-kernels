@@ -23,7 +23,9 @@ constexpr int NativeKeyWindow = NativeKeyHalves == 2 ? 3 : 2;
 
 template<int Query, int Group>
 struct NativeGeometry {
-    static constexpr int Rows = NativeAirColumns ? 64 : (Query == 1 ? 16 : ((Query * Group + 15) / 16) * 16);
+    static constexpr int MaxGroup = Group > 0 ? Group : -Group;
+    static constexpr int RawRows = ((Query * MaxGroup + 15) / 16) * 16;
+    static constexpr int Rows = NativeAirColumns ? 64 : (Query == 1 ? 16 : (RawRows < 32 ? 32 : RawRows));
     static constexpr int Threads = Query == 1 ? 64 : Rows * 2;
     static constexpr int KeyOffset = Rows * 256 > NativeTileBytes * 2 ? Rows * 256 : NativeTileBytes * 2;
     static constexpr int SharedBytes = (NativeQ16Dual || NativeAirColumns) ? NativeTileBytes * 4 : KeyOffset + NativeTileBytes;
@@ -74,6 +76,7 @@ struct DecodeParams {
     int num_cu;
     int query_heads;
     int kv_heads;
+    int gqa;
     float scale;
     int splits;
     bool automatic;
@@ -486,12 +489,13 @@ __device__ __forceinline__ void native_store(const DecodeParams& params, const f
     unsigned short* destination = static_cast<unsigned short*>(params.output);
     float* partial = static_cast<float*>(params.partial_output);
     float* partial_lse = static_cast<float*>(params.partial_lse);
+    const int gqa = Group > 0 ? Group : params.gqa;
     #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
         int row = pair & 1;
         int packed_row = row_base + (lane >> 2) + row * 8;
-        int query_index = packed_row / Group;
-        int query_head = head * Group + packed_row % Group;
+        int query_index = packed_row / gqa;
+        int query_head = head * gqa + packed_row % gqa;
         int dimension = NativeQ1Only
             ? output_base + Tile * 32 + (lane & 3) * 2 + (pair >> 1) * 8
             : output_base + Tile * 16 + (lane & 3) * 4 + (pair >> 1) * 2;
@@ -521,13 +525,14 @@ __device__ __forceinline__ void native_store(const DecodeParams& params, const f
 
 template<int Tile, int Count, int Group>
 __device__ __forceinline__ void native_scatter_output(unsigned short* shared_output, const float (&output)[Count][8],
-                                                    const float (&multipliers)[2], int query_count, int row_base, int lane) {
+                                                    const float (&multipliers)[2], int query_count, int row_base, int lane, int gqa_val) {
+    const int gqa = Group > 0 ? Group : gqa_val;
     #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
         int row = pair & 1;
         int packed_row = row_base + (lane >> 2) + row * 8;
         int dimension = Tile * 16 + (lane & 3) * 4 + (pair >> 1) * 2;
-        if (packed_row / Group < query_count) {
+        if (packed_row / gqa < query_count) {
             int index = row * 2 + (pair >> 1);
             float first = output[Tile][index] * multipliers[row];
             float second = output[Tile][index + 4] * multipliers[row];
@@ -535,7 +540,7 @@ __device__ __forceinline__ void native_scatter_output(unsigned short* shared_out
             *reinterpret_cast<unsigned int*>(shared_output + offset) = native_bfloat_pair(first, second);
         }
     }
-    if constexpr (Tile + 1 < Count) native_scatter_output<Tile + 1, Count, Group>(shared_output, output, multipliers, query_count, row_base, lane);
+    if constexpr (Tile + 1 < Count) native_scatter_output<Tile + 1, Count, Group>(shared_output, output, multipliers, query_count, row_base, lane, gqa_val);
 }
 
 template<int Query, int Group>
@@ -544,7 +549,9 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
                                                   unsigned char* shared_values, unsigned char* shared_transposed) {
     constexpr int Threads = NativeGeometry<Query, Group>::Threads;
     constexpr int OutputTiles = NativeAirColumns ? NativeAirColumnRows * 4 : (Query == 1 ? 8 : 16);
-    constexpr int ActiveRows = Query == 1 && Group <= 8 ? 1 : 2;
+    constexpr int MaxGroup = Group > 0 ? Group : -Group;
+    constexpr int ActiveRows = Query == 1 && MaxGroup <= 8 ? 1 : 2;
+    const int gqa = Group > 0 ? Group : params.gqa;
     int lane = threadIdx.x & 31;
     int warp = native_warp();
     const int* offsets = static_cast<const int*>(params.offsets);
@@ -570,8 +577,8 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
         int vector = threadIdx.x + copy * Threads;
         int row = vector >> 4;
         int dimension = (vector & 15) * 16;
-        int query_index = row / Group;
-        int query_head = head * Group + row % Group;
+        int query_index = row / gqa;
+        int query_head = head * gqa + row % gqa;
         int64_t offset = (query_begin + query_index) * params.query_row_stride
             + query_head * params.query_head_stride + dimension;
         native_copy(shared_keys + native_query_offset(row, dimension),
@@ -680,7 +687,7 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
                     for (int value = 0; value < 8; ++value) {
                         int packed_row = row_base + (lane >> 2) + ((value >> 1) & 1) * 8;
                         int key = tile * NativeKeyRows + key_half * 16 + (lane & 3) * 2 + (value & 1) + (value >> 2) * 8;
-                        if (key >= length - query_count + packed_row / Group + 1) scores[key_half][value] = -INFINITY;
+                        if (key >= length - query_count + packed_row / gqa + 1) scores[key_half][value] = -INFINITY;
                     }
                 }
             }
@@ -917,10 +924,10 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
                 #pragma unroll
                 for (int pair = 0; pair < 4; ++pair) {
                     int packed_row = row * 16 + (lane >> 2) + (pair & 1) * 8;
-                    int query_index = packed_row / Group;
+                    int query_index = packed_row / gqa;
                     if (query_index < query_count) {
                         int token = query_begin + query_index;
-                        int query_head = head * Group + packed_row % Group;
+                        int query_head = head * gqa + packed_row % gqa;
                         int dimension = warp * 64 + column * 16 + (lane & 3) * 4 + (pair >> 1) * 2;
                         int index = (pair & 1) * 2 + (pair >> 1);
                         float first = output[row * 4 + column][index] * factors[packed_row];
@@ -937,10 +944,10 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
             int vector = threadIdx.x + copy * Threads;
             int packed_row = vector >> 5;
             int dimension = (vector & 31) * 8;
-            int query_index = packed_row / Group;
+            int query_index = packed_row / gqa;
             if (query_index < query_count) {
                 int token = query_begin + query_index;
-                int query_head = head * Group + packed_row % Group;
+                int query_head = head * gqa + packed_row % gqa;
                 int offset = packed_row * 256 + (dimension ^ ((packed_row & 7) * 32));
                 *reinterpret_cast<uint4*>(params.output + token * params.output_row_stride
                     + query_head * params.output_head_stride + dimension) = *reinterpret_cast<const uint4*>(shared_output + offset);
@@ -952,7 +959,7 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
         if (single_split) {
             auto shared_output = reinterpret_cast<unsigned short*>(shared_keys);
             __syncthreads();
-            native_scatter_output<0, OutputTiles, Group>(shared_output, output, multipliers, query_count, row_base, lane);
+            native_scatter_output<0, OutputTiles, Group>(shared_output, output, multipliers, query_count, row_base, lane, gqa);
             __syncthreads();
             constexpr int VectorsPerRow = 32;
             #pragma unroll
@@ -960,10 +967,10 @@ __device__ __forceinline__ void native_decode_task(const DecodeParams& params, i
                 int vector = threadIdx.x + copy * Threads;
                 int packed_row = vector / VectorsPerRow;
                 int dimension = (vector % VectorsPerRow) * 8;
-                int query_index = packed_row / Group;
+                int query_index = packed_row / gqa;
                 if (query_index < query_count) {
                     int token = query_begin + query_index;
-                    int query_head = head * Group + packed_row % Group;
+                    int query_head = head * gqa + packed_row % gqa;
                     int offset = packed_row * 256 + (dimension ^ ((packed_row & 7) * 32));
                     *reinterpret_cast<uint4*>(params.output + token * params.output_row_stride
                         + query_head * params.output_head_stride + output_base + dimension)
@@ -1694,11 +1701,10 @@ int native_launch(DecodeParams params, hggcStream_t stream) {
     auto status = hggcGetLastError();
     if (status != hggcSuccess) return static_cast<int>(status);
     if (params.splits > 1) {
-        const bool tree_heads = params.query_heads == 32
-            || (params.query_heads == 24 && params.page_size == 256);
-        if (!params.automatic && params.batch == 1 && tree_heads && params.kv_heads == 2
-            && params.splits >= 16 && params.splits <= 128
-            && (params.max_query == 1 || params.max_query == 4)) {
+        if (!params.automatic && params.splits <= 128
+            && (params.splits > 32
+                || (params.batch == 1 && params.splits >= 16
+                    && (params.max_query == 1 || params.max_query == 4)))) {
             dim3 combine_grid(params.total_q, params.query_heads);
             if (params.splits <= 32) {
                 atrex_ppu_native_decode_combine_tree<32><<<combine_grid, 128, 0, stream>>>(params);
@@ -1724,7 +1730,7 @@ extern "C" int atrex_ppu_decode(void** pointers, int64_t* metadata, float scale,
     if (metadata[5] < 0 || metadata[5] > INT32_MAX) return static_cast<int>(hggcErrorInvalidValue);
     if (metadata[23] < 0 || metadata[23] > INT32_MAX) return static_cast<int>(hggcErrorInvalidValue);
     if (metadata[24] < 0 || metadata[24] > INT32_MAX) return static_cast<int>(hggcErrorInvalidValue);
-    if (metadata[25] < 0 || metadata[25] > INT32_MAX) return static_cast<int>(hggcErrorInvalidValue);
+    if (metadata[25] <= 0 || metadata[25] > INT32_MAX) return static_cast<int>(hggcErrorInvalidValue);
     params.queries = static_cast<const unsigned char*>(pointers[0]);
     params.keys = static_cast<const unsigned char*>(pointers[1]);
     params.values = static_cast<const unsigned char*>(pointers[2]);
@@ -1764,12 +1770,16 @@ extern "C" int atrex_ppu_decode(void** pointers, int64_t* metadata, float scale,
     params.num_cu = metadata[23];
     params.query_heads = metadata[24];
     params.kv_heads = metadata[25];
+    params.gqa = params.query_heads / params.kv_heads;
+    if (params.gqa < 1 || params.gqa > 16 || params.query_heads % params.kv_heads != 0) {
+        return static_cast<int>(hggcErrorInvalidValue);
+    }
     params.scale = scale;
     params.sort_history = splits == -1;
     const bool short_sort = params.batch >= 64 && params.max_kv >= NativeMinShortSortHistory
         && params.max_kv <= NativeMaxShortSortPages * 64;
     if (splits < 0 && (!params.sort_history || NativeVariant != DecodeVariant::q4_wide
-        || params.max_query != 4 || params.query_heads != 32 || params.kv_heads != 2
+        || params.max_query != 4 || params.gqa != 16 || params.kv_heads != 2
         || params.batch < 8 || (params.max_kv < NativeMinSortKV && !short_sort) || params.plan == nullptr
         || params.page_size != 64
         || params.max_kv % params.page_size || params.max_kv / params.page_size > 4096)) {
@@ -1778,42 +1788,50 @@ extern "C" int atrex_ppu_decode(void** pointers, int64_t* metadata, float scale,
     params.page_shift = __builtin_ctz(static_cast<unsigned int>(metadata[5]));
     params.automatic = splits <= 0;
     const bool wide_air_plan = NativeQ1Only && params.max_query == 1
-        && params.query_heads == 24 && params.kv_heads == 2 && params.page_size == 256
+        && params.gqa == 12 && params.kv_heads == 2 && params.page_size >= 256
         && params.batch == 64 && params.max_kv >= 16 * 1024 && params.max_kv <= 1024 * 1024;
     params.splits = splits > 0 ? splits : (wide_air_plan ? 64 : 32);
+    auto stream = static_cast<hggcStream_t>(stream_pointer);
     if constexpr (NativeAirColumns) {
         if (params.max_query != 4 || params.query_heads != 24 || params.kv_heads != 2
             || params.page_size != 256 || params.max_kv > 8192 || splits != 1) {
             return static_cast<int>(hggcErrorInvalidValue);
         }
-        return native_launch<4, 12>(params, static_cast<hggcStream_t>(stream_pointer));
+        return native_launch<4, 12>(params, stream);
     } else if constexpr (NativeQ16History) {
         if (scale != 0.0625f || params.query_descales || params.key_descales || params.value_descales) {
             return static_cast<int>(hggcErrorInvalidValue);
         }
     }
     if constexpr (NativeQ16Dual) {
-        if (params.max_query != 16 || params.query_heads != 32 || params.kv_heads != 2
-            || params.page_size != 64 || splits < 1 || splits > 32) {
+        if (params.max_query != 16 || params.gqa != 16
+            || params.page_size < 64 || (params.page_size & (params.page_size - 1)) != 0
+            || splits < 1 || splits > 32) {
             return static_cast<int>(hggcErrorInvalidValue);
         }
-        return native_launch<16, 16>(params, static_cast<hggcStream_t>(stream_pointer));
+        return native_launch<16, 16>(params, stream);
     } else if constexpr (NativeQ1Only) {
-        if (metadata[24] / metadata[25] == 6) return native_launch<1, 6>(params, static_cast<hggcStream_t>(stream_pointer));
-        if (metadata[24] / metadata[25] == 12) return native_launch<1, 12>(params, static_cast<hggcStream_t>(stream_pointer));
-        if (metadata[24] / metadata[25] == 8) return native_launch<1, 8>(params, static_cast<hggcStream_t>(stream_pointer));
-        return native_launch<1, 16>(params, static_cast<hggcStream_t>(stream_pointer));
+        if (params.gqa == 6) return native_launch<1, 6>(params, stream);
+        if (params.gqa == 12) return native_launch<1, 12>(params, stream);
+        if (params.gqa == 8) return native_launch<1, 8>(params, stream);
+        if (params.gqa == 16) return native_launch<1, 16>(params, stream);
+        return params.gqa <= 8 ? native_launch<1, -8>(params, stream) : native_launch<1, -16>(params, stream);
+    } else if constexpr (NativeVariant == DecodeVariant::q4_wide) {
+        if (params.gqa == 12) return native_launch<4, 12>(params, stream);
+        return native_launch<4, 16>(params, stream);
     } else {
         if (params.max_query == 5) {
-            if (metadata[24] / metadata[25] == 6) return native_launch<5, 6>(params, static_cast<hggcStream_t>(stream_pointer));
-            if (metadata[24] / metadata[25] == 12) return native_launch<5, 12>(params, static_cast<hggcStream_t>(stream_pointer));
-            if (metadata[24] / metadata[25] == 8) return native_launch<5, 8>(params, static_cast<hggcStream_t>(stream_pointer));
-            return native_launch<5, 16>(params, static_cast<hggcStream_t>(stream_pointer));
+            if (params.gqa == 6) return native_launch<5, 6>(params, stream);
+            if (params.gqa == 12) return native_launch<5, 12>(params, stream);
+            if (params.gqa == 8) return native_launch<5, 8>(params, stream);
+            if (params.gqa == 16) return native_launch<5, 16>(params, stream);
+            return params.gqa <= 8 ? native_launch<5, -8>(params, stream) : native_launch<5, -16>(params, stream);
         }
-        if (metadata[24] / metadata[25] == 6) return native_launch<4, 6>(params, static_cast<hggcStream_t>(stream_pointer));
-        if (metadata[24] / metadata[25] == 12) return native_launch<4, 12>(params, static_cast<hggcStream_t>(stream_pointer));
-        if (metadata[24] / metadata[25] == 8) return native_launch<4, 8>(params, static_cast<hggcStream_t>(stream_pointer));
-        return native_launch<4, 16>(params, static_cast<hggcStream_t>(stream_pointer));
+        if (params.gqa == 6) return native_launch<4, 6>(params, stream);
+        if (params.gqa == 12) return native_launch<4, 12>(params, stream);
+        if (params.gqa == 8) return native_launch<4, 8>(params, stream);
+        if (params.gqa == 16) return native_launch<4, 16>(params, stream);
+        return params.gqa <= 8 ? native_launch<4, -8>(params, stream) : native_launch<4, -16>(params, stream);
     }
 }
 
