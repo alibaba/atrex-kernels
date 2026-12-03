@@ -76,12 +76,15 @@ They consume optional FP32 `[batch,num_kv_heads]` descales on every call and
 replay. Q, K/V, and a caller-provided BF16 output require 8-, 16-, and 16-byte
 alignment, respectively.
 
-The prepared prefill path packs K/V into temporary buffers. Selected short-Q
-paths read K directly from the page table and pack only V, or read both K and
-V directly. The preparation workspace uses an 8 GiB grouping target. Larger
-batches reuse that workspace across groups, and a single request can exceed
-the target. Serving KV capacity, output, and Split-KV partials are separate
-allocations.
+When paged K/V pointers are 128-byte aligned, prefill stages K directly from
+the page table across all supported head layouts, page sizes, and descale modes:
+low-reuse high-concurrency batches (and single requests exceeding the V-packing
+budget) read both K and V directly with zero preparation scratch, while
+higher-reuse batches transpose only V within a reusable 2 GiB invocation-local
+budget (`ATREX_PPU_PREFILL_WORKSPACE_BYTES`) via zero-copy request slicing and
+device-side longest-processing-time (LPT) request ordering. Paged K/V buffers
+that are 16-byte aligned but not 128-byte aligned retain the `prep_kv` fallback.
+Serving KV capacity, output, and Split-KV partials are separate allocations.
 
 ZW-M890P and ZW-M890L direct-paged decode use the same API with FA3, FP8 E4M3 inputs,
 BF16 output, causal full-window attention, head dimension 256, GQA 6/8/12/16,

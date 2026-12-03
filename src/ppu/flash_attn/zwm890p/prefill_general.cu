@@ -8,13 +8,48 @@ __device__ __forceinline__ u32 scaled_query_bits(u32 bits, bool zero, u32 sign) 
 
 struct RawPrefillCache {
   const int* table = nullptr;
-  int64_t page_stride = 0;
+  int64_t block_stride = 0;
   int table_stride = 0;
-  unsigned int page_count = 0;
+  unsigned int block_count = 0;
+  int subpages = 1;
+  const int* request_order = nullptr;
 };
 
+__global__ void atrex_ppu_order_lpt(
+    const int* __restrict__ cu_q, const int* __restrict__ seq_lens,
+    int* __restrict__ order, int n_req) {
+  __shared__ int s_key[512];
+  const int tid = threadIdx.x;
+  for (int i = tid; i < n_req; i += 256) {
+    const int q_len = cu_q[i + 1] - cu_q[i];
+    s_key[i] = q_len > 0 ? seq_lens[i] : -1;
+  }
+  __syncthreads();
+  for (int i = tid; i < n_req; i += 256) {
+    const int key = s_key[i];
+    int rank = 0;
+    for (int j = 0; j < n_req; ++j) {
+      const int other = s_key[j];
+      rank += (other > key) || (other == key && j < i);
+    }
+    order[rank] = i;
+  }
+}
+
+torch::Tensor build_lpt_request_order(torch::Tensor cu_q, torch::Tensor seq_lens, int64_t max_pages) {
+  const int n_req = static_cast<int>(seq_lens.numel());
+  if (n_req < 2 || n_req > 512 || (max_pages > 0 && max_pages < 64)) {
+    return torch::Tensor();
+  }
+  auto order = torch::empty({n_req}, seq_lens.options());
+  atrex_ppu_order_lpt<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      cu_q.data_ptr<int>(), seq_lens.data_ptr<int>(), order.data_ptr<int>(), n_req);
+  return order;
+}
+
 template <int SPLIT, bool GROUPED = false, int QK_BUNDLE = 4, int HEAD_GROUP = 4,
-          int FIXED_HEADS = 0, bool SCALED = false, bool LINEAR_AIU = false, bool RAW_KV = false>
+          int FIXED_HEADS = 0, bool SCALED = false, bool LINEAR_AIU = false,
+          bool RAW_KV = false, bool DIRECT_K = false>
 __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex_ppu_attn_general(
     const unsigned char* __restrict__ q, const unsigned char* __restrict__ k_fp8,
     const unsigned char* __restrict__ v_fp8, const float* __restrict__ kscale,
@@ -23,10 +58,12 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     float* __restrict__ o_part, int n_req, int max_pages, int n_tok, int nsplit,
     int query_heads, int kv_heads, const float* __restrict__ descales, float softmax_scale,
     RawPrefillCache raw) {
-  static_assert(!RAW_KV || (FIXED_HEADS == 6 && SCALED && !LINEAR_AIU));
+  static_assert(!(RAW_KV && LINEAR_AIU));
+  static_assert(!DIRECT_K || (LINEAR_AIU && !RAW_KV));
+  constexpr bool NATIVE_K = RAW_KV || DIRECT_K;
   constexpr bool GENERAL = FIXED_HEADS == 0 || SCALED;
   constexpr bool PACKED = FIXED_HEADS != 0;
-  constexpr bool compact_raw = RAW_KV && HEAD_GROUP == 2;
+  constexpr bool compact_raw = RAW_KV && PACKED && HEAD_GROUP == 2;
   constexpr int buffers = compact_raw ? 2 : NBUF;
   extern __shared__ __align__(128) unsigned char sm[];
   unsigned char* Ks = sm;
@@ -39,7 +76,8 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   constexpr int query_tile = PACKED ? MQ * HEAD_GROUP : MQ;
   int bx = GROUPED ? blockIdx.x / head_groups : blockIdx.x;
   int req = -1, qbi = 0, nb_req = 0;
-  for (int r = 0; r < n_req; ++r) {
+  for (int idx = 0; idx < n_req; ++idx) {
+    const int r = raw.request_order ? raw.request_order[idx] : idx;
     const int nb = ((cu_q[r + 1] - cu_q[r]) * (PACKED ? FIXED_HEADS : 1) + query_tile - 1) / query_tile;
     if (bx < nb) { req = r; qbi = bx; nb_req = nb; break; }
     bx -= nb;
@@ -102,7 +140,7 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   u32 qf[KSTEPS][4];
 #pragma unroll
   for (int ks = 0; ks < KSTEPS; ++ks) {
-    if constexpr (RAW_KV) {
+    if constexpr (NATIVE_K) {
       // Native AIU K pairs with Q groups from the two 16-channel slabs.
       const int channel = ks * 32 + 4 * la;
       const auto* a = reinterpret_cast<const u32*>(
@@ -138,9 +176,11 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   u32 Aprev[4] = {0u, 0u, 0u, 0u};
 #endif
 
-  const unsigned char* kg = RAW_KV ? k_fp8 : k_fp8 + ((size_t)packed_request * max_pages + p_lo) * KPAGE_BYTES;
-  const unsigned char* vg = RAW_KV ? v_fp8 : v_fp8 + ((size_t)packed_request * max_pages + p_lo) * VPAGE_BYTES;
-  const int* pages = RAW_KV ? raw.table + (size_t)req * raw.table_stride : nullptr;
+  const unsigned char* kg = NATIVE_K ? k_fp8 + kv_head * HEAD_DIM :
+      k_fp8 + ((size_t)packed_request * max_pages + p_lo) * KPAGE_BYTES;
+  const unsigned char* vg = RAW_KV ? v_fp8 + kv_head * HEAD_DIM :
+      v_fp8 + ((size_t)packed_request * max_pages + p_lo) * VPAGE_BYTES;
+  const int* pages = NATIVE_K ? raw.table + (size_t)req * raw.table_stride : nullptr;
   const int copy_warp = (LINEAR_AIU || RAW_KV) ? __shfl_sync(0xffffffffu, warp, 0) : -1;
 #define STAGE_NC(buf, page)                                                                            \
   do {                                                                                                 \
@@ -150,12 +190,16 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     if constexpr (RAW_KV) {                                                                            \
       if (copy_warp == 0) {                                                                            \
         const int _logical = p_lo + _page;                                                             \
-        const int _pid = __ldg(pages + _logical);                                                      \
-        if (static_cast<unsigned int>(_pid) < raw.page_count) {                                        \
-          const size_t _offset = (size_t)_pid * raw.page_stride;                                       \
+        const int _pid = raw.subpages == 1 ? __ldg(pages + _logical) :                                 \
+            __ldg(pages + _logical / raw.subpages);                                                    \
+        if (static_cast<unsigned int>(_pid) < raw.block_count) {                                       \
+          const size_t _sub = raw.subpages == 1 ? 0 :                                                  \
+              (size_t)(_logical % raw.subpages) * (PAGE * n_kv_heads * HEAD_DIM);                      \
+          const size_t _offset = (size_t)_pid * raw.block_stride + _sub;                               \
           const int _valid = min(PAGE, kv_len - _logical * PAGE);                                      \
-          direct_stage_key<1>(_kd, kg + _offset, _valid);                                              \
-          direct_stage_key<1>(_vd, vg + _offset, _valid);                                              \
+          const unsigned long long _rstride = (unsigned long long)n_kv_heads * HEAD_DIM;               \
+          direct_stage_key_dyn(_kd, kg + _offset, _valid, _rstride);                                   \
+          direct_stage_key_dyn(_vd, vg + _offset, _valid, _rstride);                                   \
         } else {                                                                                       \
           _Pragma("unroll") for (int c = 0; c < KPAGE_BYTES / (32 * 16); ++c) {                        \
             const int _offset = (32 * c + lane) * 16;                                                  \
@@ -163,6 +207,22 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
             *reinterpret_cast<uint4*>(_vd + _offset) = make_uint4(0, 0, 0, 0);                         \
           }                                                                                            \
         }                                                                                              \
+      }                                                                                                \
+    } else if constexpr (DIRECT_K) {                                                                   \
+      if (copy_warp == 0) {                                                                            \
+        const int _logical = p_lo + _page;                                                             \
+        const int _pid = __ldg(pages + _logical);                                                      \
+        if (static_cast<unsigned int>(_pid) < raw.block_count) {                                       \
+          const size_t _offset = (size_t)_pid * raw.block_stride;                                      \
+          const int _valid = min(PAGE, kv_len - _logical * PAGE);                                      \
+          direct_stage_key_dyn(_kd, kg + _offset, _valid, (unsigned long long)n_kv_heads * HEAD_DIM);  \
+        } else {                                                                                       \
+          _Pragma("unroll") for (int c = 0; c < KPAGE_BYTES / (32 * 16); ++c) {                        \
+            const int _offset = (32 * c + lane) * 16;                                                  \
+            *reinterpret_cast<uint4*>(_kd + _offset) = make_uint4(0, 0, 0, 0);                         \
+          }                                                                                            \
+        }                                                                                              \
+        aiu_stage_packed_page(_vd, vg + (size_t)_page * VPAGE_BYTES);                                  \
       }                                                                                                \
     } else if constexpr (LINEAR_AIU) {                                                                 \
       if (copy_warp == 0) {                                                                            \
@@ -286,7 +346,7 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
       if (pg > npg || skip_warp) continue;
     const unsigned char* Kb = Ks + (pg & (buffers - 1)) * KPAGE_BYTES;
     const unsigned char* Vb = Vs + (pg & (buffers - 1)) * VPAGE_BYTES;
-    const u32 key_block = RAW_KV ? static_cast<u32>(__cvta_generic_to_shared(Kb) >> 4) :
+    const u32 key_block = NATIVE_K ? static_cast<u32>(__cvta_generic_to_shared(Kb) >> 4) :
         static_cast<u32>(reinterpret_cast<uintptr_t>(Kb) / 16);
     const u32 value_block = static_cast<u32>(reinterpret_cast<uintptr_t>(Vb) / 16);
 #if !SPG4
@@ -303,8 +363,8 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     for (int step = 0; step < KSTEPS; ++step) {
       u32 first_key[4];
       u32 second_key[4];
-      load_prefill_key<RAW_KV>(first_key, key_block, step, 2);
-      load_prefill_key<RAW_KV>(second_key, key_block, step, 3);
+      load_prefill_key<NATIVE_K>(first_key, key_block, step, 2);
+      load_prefill_key<NATIVE_K>(second_key, key_block, step, 3);
       MMA_E4M3(page_scores[2], qf[step], first_key);
       MMA_E4M3(page_scores[3], qf[step], second_key);
     }
@@ -324,11 +384,11 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
 #pragma unroll
         for (int element = 0; element < 8; ++element) {
           const int logical = 4 * la + 2 * (element >> 2) + (element & 1);
-          const int key = RAW_KV ? direct_key_token(logical) : logical;
+          const int key = NATIVE_K ? direct_key_token(logical) : logical;
           if ((PACKED ?
                 physical_page * PAGE + tile * 16 + key >
                     (q0 + warp_row + 2 * lq + ((element >> 1) & 1)) / (PACKED ? FIXED_HEADS : 1) + kv_len - q_len - kv_lo :
-                2 * (element >> 2) + (element & 1) - ((element >> 1) & 1) > mask_limit) ||
+                key - 4 * la - ((element >> 1) & 1) > mask_limit) ||
               key >= kv_len - kv_lo - physical_page * PAGE - tile * 16)
             page_scores[tile][element] = -INFINITY;
         }
@@ -337,8 +397,8 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
 
     u32 future_first_key[4];
     u32 future_second_key[4];
-    load_prefill_key<RAW_KV>(future_first_key, key_block, 0, 0);
-    load_prefill_key<RAW_KV>(future_second_key, key_block, 0, 1);
+    load_prefill_key<NATIVE_K>(future_first_key, key_block, 0, 0);
+    load_prefill_key<NATIVE_K>(future_second_key, key_block, 0, 1);
     u32 first_probability[4];
     {
       constexpr int group = 1;
@@ -395,8 +455,8 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
                   second_key[word] = future_second_key[word];
                 }
               } else {
-                load_prefill_key<RAW_KV>(first_key, key_block, step, 0);
-                load_prefill_key<RAW_KV>(second_key, key_block, step, 1);
+                load_prefill_key<NATIVE_K>(first_key, key_block, step, 0);
+                load_prefill_key<NATIVE_K>(second_key, key_block, step, 1);
               }
               MMA_E4M3(page_scores[0], qf[step], first_key);
               MMA_E4M3(page_scores[1], qf[step], second_key);
@@ -420,15 +480,19 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
 #pragma unroll
         for (int element = 0; element < 8; ++element) {
           const int logical = 4 * la + 2 * (element >> 2) + (element & 1);
-          const int key = RAW_KV ? direct_key_token(logical) : logical;
+          const int key = NATIVE_K ? direct_key_token(logical) : logical;
           if ((PACKED ?
                 physical_page * PAGE + tile * 16 + key >
                     (q0 + warp_row + 2 * lq + ((element >> 1) & 1)) / (PACKED ? FIXED_HEADS : 1) + kv_len - q_len - kv_lo :
-                2 * (element >> 2) + (element & 1) - ((element >> 1) & 1) > mask_limit) ||
+                key - 4 * la - ((element >> 1) & 1) > mask_limit) ||
               key >= kv_len - kv_lo - physical_page * PAGE - tile * 16)
             page_scores[tile][element] = -INFINITY;
         }
       }
+    }
+    u32 raw_v_lo[4], raw_v_hi[4];
+    if constexpr (RAW_KV) {
+      issue_raw_prefill_value_loads<1>(raw_v_lo, raw_v_hi, Vb, 0);
     }
     float future_scale[2] = {1.f, 1.f};
     bool future_rescale = false;
@@ -465,10 +529,21 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
       for (int dimension_tile = 0; dimension_tile < NDT; ++dimension_tile) {
         if constexpr (RAW_KV) {
           if ((dimension_tile & 1) == 0) {
+            const int pair = dimension_tile >> 1;
+            u32 next_v_lo[4], next_v_hi[4];
+            if (pair + 1 < NDT / 2)
+              issue_raw_prefill_value_loads<1>(next_v_lo, next_v_hi, Vb, pair + 1);
+            else
+              issue_raw_prefill_value_loads<0>(next_v_lo, next_v_hi, Vb, 0);
             u32 first[4], second[4];
-            load_raw_prefill_value_pair<1>(first, second, Vb, dimension_tile >> 1);
+            perm_raw_prefill_value_pair(first, second, raw_v_lo, raw_v_hi);
             MMA_PV(acc[dimension_tile], first_probability, first);
             MMA_PV(acc[dimension_tile + 1], first_probability, second);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+              raw_v_lo[w] = next_v_lo[w];
+              raw_v_hi[w] = next_v_hi[w];
+            }
           }
         } else {
           u32 value_fragment[4];
@@ -508,10 +583,21 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     for (int dimension_tile = 0; dimension_tile < NDT; ++dimension_tile) {
       if constexpr (RAW_KV) {
         if ((dimension_tile & 1) == 0) {
+          const int pair = dimension_tile >> 1;
+          u32 next_v_lo[4], next_v_hi[4];
+          if (pair + 1 < NDT / 2)
+            issue_raw_prefill_value_loads<0>(next_v_lo, next_v_hi, Vb, pair + 1);
           u32 first[4], second[4];
-          load_raw_prefill_value_pair<0>(first, second, Vb, dimension_tile >> 1);
+          perm_raw_prefill_value_pair(first, second, raw_v_lo, raw_v_hi);
           MMA_PV(acc[dimension_tile], second_probability, first);
           MMA_PV(acc[dimension_tile + 1], second_probability, second);
+          if (pair + 1 < NDT / 2) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+              raw_v_lo[w] = next_v_lo[w];
+              raw_v_hi[w] = next_v_hi[w];
+            }
+          }
         }
       } else {
         u32 value_fragment[4];
@@ -634,7 +720,8 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   }
 }
 
-template <int HEAD_GROUP, int FIXED_HEADS = 0, bool SCALED = false, bool LINEAR_AIU = false, bool RAW_KV = false>
+template <int HEAD_GROUP, int FIXED_HEADS = 0, bool SCALED = false, bool LINEAR_AIU = false,
+          bool RAW_KV = false, bool DIRECT_K = false>
 void launch_attn_head_group(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tensor kscale,
           torch::Tensor vamax, torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
           torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit,
@@ -645,16 +732,18 @@ void launch_attn_head_group(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor 
   const int n_tok = (int)out.size(0);
   const int query_heads = (int)q.size(1);
   const float* scales = descales.numel() ? descales.data_ptr<float>() : nullptr;
-  const int launch_nblk = FIXED_HEADS ? (n_tok * FIXED_HEADS + MQ * HEAD_GROUP - 1) / (MQ * HEAD_GROUP) + (n_req > 1 ? n_req : 0) :
-      (n_req == 1 ? (n_tok + MQ - 1) / MQ : (int)nblk);
+  const int packed_nblk = (n_tok * FIXED_HEADS + MQ * HEAD_GROUP - 1) / (MQ * HEAD_GROUP) + (n_req > 1 ? n_req : 0);
+  const int launch_nblk = FIXED_HEADS ? (nblk > 0 ? std::min((int)nblk, packed_nblk) : packed_nblk) :
+      (nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ);
   const int head_groups = FIXED_HEADS ? 1 : query_heads / HEAD_GROUP;
-  constexpr int buffers = RAW_KV && HEAD_GROUP == 2 ? 2 : NBUF;
+  constexpr int buffers = (RAW_KV && (FIXED_HEADS != 0) && HEAD_GROUP == 2) ? 2 : NBUF;
   constexpr int smem = buffers * (KPAGE_BYTES + VPAGE_BYTES);
   static bool once = false;
   if (!once) {
-    cudaFuncSetAttribute(atrex_ppu_attn_general<0, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaFuncSetAttribute(atrex_ppu_attn_general<1, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    if constexpr (!RAW_KV) cudaFuncSetAttribute(atrex_ppu_attn_general<1, GROUPED, 2, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(atrex_ppu_attn_general<0, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(atrex_ppu_attn_general<1, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if constexpr (!RAW_KV && !DIRECT_K)
+      cudaFuncSetAttribute(atrex_ppu_attn_general<1, GROUPED, 2, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     once = true;
   }
   const auto qp = reinterpret_cast<const unsigned char*>(q.data_ptr());
@@ -664,22 +753,25 @@ void launch_attn_head_group(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor 
   auto stream = at::cuda::getCurrentCUDAStream();
   if (nsplit <= 1) {
     dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * head_groups) : dim3((unsigned)launch_nblk, head_groups);
-    atrex_ppu_attn_general<0, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV><<<grid, threads, smem, stream>>>(
+    atrex_ppu_attn_general<0, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K><<<grid, threads, smem, stream>>>(
         qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
         seq_lens.data_ptr<int>(), op, nullptr, n_req, (int)max_pages, n_tok, 1,
         query_heads, (int)kv_heads, scales, (float)softmax_scale, raw);
   } else {
     dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * head_groups, 1, (unsigned)nsplit) : dim3((unsigned)launch_nblk, head_groups, (unsigned)nsplit);
-    if (!RAW_KV && nsplit == 2)
-      atrex_ppu_attn_general<1, GROUPED, 2, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV><<<grid, threads, smem, stream>>>(
-          qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
-          seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
-          (int)nsplit, query_heads, (int)kv_heads, scales, (float)softmax_scale, raw);
-    else
-      atrex_ppu_attn_general<1, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV><<<grid, threads, smem, stream>>>(
-          qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
-          seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
-          (int)nsplit, query_heads, (int)kv_heads, scales, (float)softmax_scale, raw);
+    if constexpr (!RAW_KV && !DIRECT_K) {
+      if (nsplit == 2) {
+        atrex_ppu_attn_general<1, GROUPED, 2, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K><<<grid, threads, smem, stream>>>(
+            qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
+            seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
+            (int)nsplit, query_heads, (int)kv_heads, scales, (float)softmax_scale, raw);
+        return;
+      }
+    }
+    atrex_ppu_attn_general<1, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K><<<grid, threads, smem, stream>>>(
+        qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
+        seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
+        (int)nsplit, query_heads, (int)kv_heads, scales, (float)softmax_scale, raw);
   }
 }
 
@@ -714,14 +806,76 @@ void launch_attn_general(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_f
         o_part, max_pages, nblk, nsplit, kv_heads, descales, softmax_scale);
 }
 
+void attn_general_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8,
+                           torch::Tensor table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                           torch::Tensor out, torch::Tensor partial, int64_t max_pages,
+                           int64_t nblk, int64_t nsplit, int64_t kv_heads,
+                           torch::Tensor descales, double softmax_scale) {
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(raw_k.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v_fp8.data_ptr())) & 127) == 0,
+              "general direct-K requires 128-byte-aligned key and value pages");
+  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, max_pages);
+  const RawPrefillCache raw{table.data_ptr<int>(), raw_k.stride(0),
+      static_cast<int>(table.stride(0)), static_cast<unsigned int>(raw_k.size(0)), 1,
+      order.defined() ? order.data_ptr<int>() : nullptr};
+  const int group = q.size(1) / kv_heads;
+  if (q.size(1) == 6 && kv_heads == 1 && descales.numel() == 0 && softmax_scale == 0.0625)
+    launch_attn_head_group<4, 6, false, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
+  else if (q.size(1) == 6 && kv_heads == 1)
+    launch_attn_head_group<4, 6, true, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
+  else if (group % 4 == 0)
+    launch_attn_head_group<4, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
+  else if (group % 6 == 0)
+    launch_attn_head_group<6, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
+  else
+    launch_attn_head_group<2, 0, false, true, false, true>(q, raw_k, v_fp8, descales,
+        descales, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, kv_heads, descales,
+        softmax_scale, raw);
+}
+
 void attn_air_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                         torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                         torch::Tensor out, torch::Tensor partial, int64_t nsplit,
                         torch::Tensor descales, double softmax_scale, bool compact) {
   const RawPrefillCache raw{block_table.data_ptr<int>(), k.stride(0),
-      static_cast<int>(block_table.stride(0)), static_cast<unsigned int>(k.size(0))};
+      static_cast<int>(block_table.stride(0)), static_cast<unsigned int>(k.size(0)),
+      static_cast<int>(k.size(1) / PAGE), nullptr};
   const auto launch = compact ? launch_attn_head_group<2, 6, true, false, true> :
                                 launch_attn_head_group<4, 6, true, false, true>;
   launch(q, k, v, descales, descales, cu_q, seq_lens, out, partial,
          0, 0, nsplit, 1, descales, softmax_scale, raw);
+}
+
+void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                    torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                    torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
+                    int64_t kv_heads, torch::Tensor descales, double softmax_scale) {
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v.data_ptr())) & 127) == 0,
+              "direct-KV requires 128-byte-aligned key and value pages");
+  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, 0);
+  const RawPrefillCache raw{block_table.data_ptr<int>(), k.stride(0),
+      static_cast<int>(block_table.stride(0)), static_cast<unsigned int>(k.size(0)),
+      static_cast<int>(k.size(1) / PAGE), order.defined() ? order.data_ptr<int>() : nullptr};
+  const int group = q.size(1) / kv_heads;
+  if (q.size(1) == 6 && kv_heads == 1)
+    launch_attn_head_group<4, 6, true, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
+  else if (group % 4 == 0)
+    launch_attn_head_group<4, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
+  else if (group % 6 == 0)
+    launch_attn_head_group<6, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
+  else
+    launch_attn_head_group<2, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw);
 }

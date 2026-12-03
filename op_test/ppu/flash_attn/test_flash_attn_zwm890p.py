@@ -253,41 +253,50 @@ def test_prefill_native_translation_units():
     ((6, 1), False, 1), ((6, 1), True, 4),
     ((8, 1), False, 1), ((8, 1), False, 4),
     ((24, 2), True, 1), ((32, 2), True, 4),
+    ((12, 2), True, 2), ((10, 1), True, 1),
 ])
-def test_prefill_bounded_workspace_groups(heads, scaled, splits, monkeypatch):
+def test_prefill_above_workspace_budget_uses_zero_workspace_direct_kv(heads, scaled, splits, monkeypatch):
+    from types import SimpleNamespace
     from atrex import flash_attn_varlen_func
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime as runtime
 
-    # Force a small workspace: empty requests, global Q offsets, descales and
-    # split outputs must stay correct when metadata changes during graph replay.
+    # Force zero-workspace Direct-KV: empty requests, global Q offsets, descales,
+    # multi-subpage blocks and split outputs must stay exact across graph replay.
     case = build_case(256, [17, 0, 65, 2, 129], [257, 0, 513, 65, 513],
                       hq=heads[0], hkv=heads[1])
+    for request, kv_len in enumerate(case["seqused_k"].tolist()):
+        valid_limit = max(kv_len, 129 if request == 3 else kv_len)
+        if valid_limit % 256:
+            page = int(case["block_table"][request, valid_limit // 256])
+            case["v"][page, valid_limit % 256:].view(torch.uint8).fill_(0x7f)
     if not scaled:
         for name in ("q_descale", "k_descale", "v_descale"):
             case[name] = None
-    expected = flash_attn_varlen_func(**case, num_splits=splits)
-    pages = (case["max_seqlen_k"] + 63) // 64
-    budget = runtime._group_layout(5, 2, heads[1], pages, scaled)[1]
-    monkeypatch.setattr(runtime, "_PREP_WORKSPACE_BYTES", budget)
-    allocations = []
-    allocate = runtime._group_workspace
+    monkeypatch.setattr(runtime, "_PREP_WORKSPACE_BYTES", 1024)
+    extension = runtime._extension(case["q"].device)
+    calls = []
 
-    def checked_workspace(*args):
-        result = allocate(*args)
-        allocations.append(result[0]["k"].untyped_storage().nbytes())
-        return result
+    def unexpected(*_args):
+        raise AssertionError("Zero-workspace Direct-KV must not invoke prep kernels")
 
-    monkeypatch.setattr(runtime, "_group_workspace", checked_workspace)
-    actual = flash_attn_varlen_func(**case, num_splits=splits)
-    # Check the entire backing allocation, not just the two packed tensors.
-    assert allocations and max(allocations) <= budget
-    assert torch.equal(actual, expected)
+    def attn_direct_kv(*args):
+        calls.append(args[9])
+        return extension.attn_direct_kv(*args)
+
+    monkeypatch.setattr(runtime, "_extension", lambda _device: SimpleNamespace(
+        prep_kv=unexpected,
+        prep_v_direct_k=unexpected,
+        attn_direct_kv=attn_direct_kv,
+        combine=extension.combine,
+    ))
     _check(case, splits=splits)
+    assert calls == [splits]
+
+    monkeypatch.setattr(runtime, "_extension", lambda _device, ext=extension: ext)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         graph_out = flash_attn_varlen_func(**case, num_splits=splits)
-    # Keep total Q and its upper bound fixed, but move work between requests.
-    # Replay must re-plan from device metadata, not reuse captured boundaries.
+    # Keep total Q fixed while moving tokens across requests on device.
     case["cu_seqlens_q"].copy_(torch.tensor([0, 0, 0, 100, 213, 213],
                                             dtype=torch.int32, device="cuda"))
     case["seqused_k"][3] = 129
@@ -299,67 +308,79 @@ def test_prefill_bounded_workspace_groups(heads, scaled, splits, monkeypatch):
     torch.testing.assert_close(graph_out.float(), expected, atol=.03, rtol=.05)
     if heads == (6, 1) and not scaled and splits == 1:
         names = profile_case(case)
-        assert any("atrex_ppu_prefill_group_plan" in name for name in names)
-        assert any("atrex_ppu_prefill_group_metadata" in name for name in names)
+        assert any("atrex_ppu_attn_general" in name for name in names)
+        assert not any("atrex_ppu_prep_raw" in name for name in names)
 
 
-@pytest.mark.parametrize("heads", [(8, 1), (32, 2)])
-def test_prefill_direct_key_bounds_value_workspace(heads, monkeypatch):
-    from atrex import flash_attn_varlen_func
+@pytest.mark.parametrize("heads,page_size,scaled", [
+    ((6, 1), 64, False), ((6, 1), 256, True),
+    ((24, 2), 64, True), ((24, 2), 256, False),
+    ((8, 1), 256, False), ((8, 1), 256, True),
+    ((32, 2), 256, False), ((32, 2), 128, True),
+])
+def test_prefill_universal_direct_key_all_heads_pages_and_descales(heads, page_size, scaled, monkeypatch):
+    from types import SimpleNamespace
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime as runtime
 
-    batch, page, query = 8, 64, 128
-    hq, hkv = heads
-    case = build_case(page, [query] * batch, [257 + 9 * i for i in range(batch)], hq=hq, hkv=hkv)
-    case["max_seqlen_k"] = 64 * 1024 + query
-    pages = case["max_seqlen_k"] // page
-    table = case["block_table"]
-    case["block_table"] = torch.nn.functional.pad(table, (0, pages - table.shape[1]), value=-1)
-    for name in ("q_descale", "k_descale", "v_descale"):
-        case[name] = None
-    expected = flash_attn_varlen_func(**case)
+    case = build_case(page_size, [65, 17], [513, 259], hq=heads[0], hkv=heads[1])
+    if not scaled:
+        for name in ("q_descale", "k_descale", "v_descale"):
+            case[name] = None
+    extension = runtime._extension(case["q"].device)
+    calls = []
 
-    budget = runtime._group_layout(batch, 2, hkv, pages, False, direct_k=True)[1]
-    monkeypatch.setattr(runtime, "_PREP_WORKSPACE_BYTES", budget)
-    allocate = runtime._group_workspace
-    allocations = []
+    def unexpected(*_args):
+        raise AssertionError("Aligned inputs within budget must use Direct-K without packed K")
 
-    def checked_workspace(*args):
-        views, capacity, _, slots = result = allocate(*args)
-        assert capacity == 2 and slots > 1
-        assert views["k"].numel() == 0
-        allocations.append(views["v"].untyped_storage().nbytes())
-        return result
+    def prep_v_direct_k(*args):
+        calls.append("prep_v")
+        return extension.prep_v_direct_k(*args)
 
-    monkeypatch.setattr(runtime, "_group_workspace", checked_workspace)
-    actual = flash_attn_varlen_func(**case)
-    assert allocations and max(allocations) <= budget
-    assert torch.equal(actual, expected)
-    _check(case, graph=True)
+    def attn_direct_k(*args):
+        calls.append("direct_k")
+        return extension.attn_direct_k(*args)
+
+    def attn_general_direct_k(*args):
+        calls.append("general_direct_k")
+        return extension.attn_general_direct_k(*args)
+
+    monkeypatch.setattr(runtime, "_extension", lambda _device: SimpleNamespace(
+        prep_kv=unexpected,
+        attn=unexpected,
+        prep_v_direct_k=prep_v_direct_k,
+        attn_direct_k=attn_direct_k,
+        attn_general_direct_k=attn_general_direct_k,
+        combine=extension.combine,
+    ))
+    _check(case, splits=2, graph=True)
+    expected_attn = "direct_k" if heads in ((8, 1), (32, 2)) and not scaled else "general_direct_k"
+    assert "prep_v" in calls and expected_attn in calls
 
 
-def test_prefill_single_request_exceeds_workspace_target(monkeypatch):
-    from atrex import flash_attn_varlen_func
+def test_prefill_unaligned_cache_falls_back_to_prep_kv(monkeypatch):
+    from types import SimpleNamespace
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime as runtime
 
-    case = _case(64, [65, 17], [257, 513])
-    expected = flash_attn_varlen_func(**case)
-    monkeypatch.setattr(runtime, "_PREP_WORKSPACE_BYTES", 1024)
-    allocations = []
-    allocate = runtime._group_workspace
+    case = _case(64, [65, 17], [257, 513], contiguous=True)
+    raw_k = torch.empty(case["k"].numel() + 16, dtype=case["k"].dtype, device="cuda")
+    raw_v = torch.empty(case["v"].numel() + 16, dtype=case["v"].dtype, device="cuda")
+    case["k"] = raw_k[16:].view(case["k"].shape).copy_(case["k"])
+    case["v"] = raw_v[16:].view(case["v"].shape).copy_(case["v"])
+    assert case["k"].data_ptr() % 128 == 16
+    extension = runtime._extension(case["q"].device)
+    calls = []
 
-    def checked_workspace(*args):
-        result = allocate(*args)
-        views, capacity, minimum, slots = result
-        assert capacity == minimum == 1 and slots == 2
-        allocations.append(views["k"].untyped_storage().nbytes())
-        return result
+    def prep_kv(*args):
+        calls.append("prep_kv")
+        return extension.prep_kv(*args)
 
-    monkeypatch.setattr(runtime, "_group_workspace", checked_workspace)
-    actual = flash_attn_varlen_func(**case)
-    assert allocations and min(allocations) > runtime._PREP_WORKSPACE_BYTES
-    assert torch.equal(actual, expected)
-    _check(case, graph=True)
+    monkeypatch.setattr(runtime, "_extension", lambda _device: SimpleNamespace(
+        prep_kv=prep_kv,
+        attn=extension.attn,
+        combine=extension.combine,
+    ))
+    _check(case, splits=1)
+    assert calls == ["prep_kv"]
 
 
 def test_eager_scratch_not_retained_per_layer_or_shape():
@@ -1097,16 +1118,18 @@ def test_air_short_prefill_auto_split(batch, query, splits, monkeypatch):
     extension = prefill_runtime._extension(case["q"].device)
     dispatched = []
 
-    def attn(*args):
+    def attn_general_direct_k(*args):
         dispatched.append(args[-4])
-        return extension.attn(*args)
+        return extension.attn_general_direct_k(*args)
 
     def attn_air_direct_kv(*args):
         dispatched.append(args[8])
         return extension.attn_air_direct_kv(*args)
 
     monkeypatch.setattr(prefill_runtime, "_extension", lambda _device: SimpleNamespace(
-        attn=attn, attn_air_direct_kv=attn_air_direct_kv, prep_kv=extension.prep_kv,
+        attn_general_direct_k=attn_general_direct_k,
+        attn_air_direct_kv=attn_air_direct_kv,
+        prep_v_direct_k=extension.prep_v_direct_k,
         combine=extension.combine,
     ))
     _check(case, graph=True)
@@ -1115,7 +1138,8 @@ def test_air_short_prefill_auto_split(batch, query, splits, monkeypatch):
 
 @pytest.mark.parametrize("batch,query,heads,bounded,prefix_k", [
     (16, 128, (6, 1), False, 64),
-    (8, 128, (8, 1), True, 64),
+    (8, 128, (8, 1), "zero", 64),
+    (8, 256, (8, 1), "sliced", 64),
     (8, 128, (32, 2), False, 64),
     (2, 512, (32, 2), False, 64),
     (1, 16, (32, 2), False, 64),
@@ -1135,9 +1159,11 @@ def test_prefill_graph_leaves_query_padding_zero(batch, query, heads, bounded, p
     case["block_table"] = torch.nn.functional.pad(table, (0, pages - table.shape[1]), value=-1)
     for name in ("q_descale", "k_descale", "v_descale"):
         case[name] = None
-    if bounded:
-        budget = prefill_runtime._group_layout(batch, 2, hkv, pages, False, direct_k=True)[1]
-        monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", budget)
+    if bounded == "zero":
+        monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 1024)
+    elif bounded == "sliced":
+        req_v_bytes = hkv * ((case["max_seqlen_k"] + 63) // 64) * 16384
+        monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 2 * req_v_bytes)
 
     out = torch.empty_like(case["q"], dtype=torch.bfloat16)
     flash_attn_varlen_func(**case, out=out)
@@ -1319,3 +1345,136 @@ def test_decode_gqa8_expanded_unit_descales(query):
     expected, _ = reference(case)
     actual = flash_attn_varlen_func(**case)
     torch.testing.assert_close(actual.float(), expected, atol=.03, rtol=.05)
+
+
+def test_high_batch_heads6_prefill_graph_with_short_actual_kv():
+    batch, query = 72, 88
+    lengths = [query + (request % 6) * 17 for request in range(batch)]
+    case = build_case(64, [query] * batch, lengths, hq=6, hkv=1)
+    case["max_seqlen_k"] = 64 * 1024 + query
+    width = (case["max_seqlen_k"] + 63) // 64
+    table = case["block_table"]
+    case["block_table"] = torch.nn.functional.pad(table, (0, width - table.shape[1]), value=-1)
+    for request, length in enumerate(lengths):
+        if length % 64:
+            page = table[request, length // 64].item()
+            case["v"][page, length % 64:].view(torch.uint8).fill_(0x7f)
+    q_scales = torch.tensor([.5, -.75, 0., 1.], device="cuda").repeat(batch // 4)
+    case["q_descale"].copy_(q_scales[:, None])
+    case["k_descale"].fill_(1.25)
+    case["v_descale"].fill_(.5)
+    _check(case, graph=True)
+
+
+@pytest.mark.parametrize("batch", [4, 16, 32])
+def test_q16_intermediate_batch_routes_to_native_decode(batch, monkeypatch):
+    from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
+
+    lengths = [16401] + [129 + 17 * (i % 5) for i in range(batch - 1)]
+    case = build_case(64, [16] * batch, lengths, hq=32, hkv=2)
+    for name in ("q_descale", "k_descale", "v_descale"):
+        case[name] = None
+
+    def unpacked_only(_device):
+        pytest.fail("Q16 intermediate batch unexpectedly launches prepared prefill")
+
+    monkeypatch.setattr(prefill_runtime, "_extension", unpacked_only)
+    _check(case, graph=True)
+
+
+@pytest.mark.parametrize("query,heads,expected_splits", [
+    (256, (8, 1), 10),
+    (508, (8, 1), 3),
+    (1024, (8, 1), 1),
+    (256, (32, 2), 12),
+])
+def test_generalized_direct_key_chunked_prefill(query, heads, expected_splits, monkeypatch):
+    from types import SimpleNamespace
+    from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
+
+    case = build_case(64, [query], [query + 129], hq=heads[0], hkv=heads[1])
+    for name in ("q_descale", "k_descale", "v_descale"):
+        case[name] = None
+    case["max_seqlen_k"] = 64 * 1024 + query
+    table = case["block_table"]
+    pages = (case["max_seqlen_k"] + 63) // 64
+    case["block_table"] = torch.nn.functional.pad(table, (0, pages - table.shape[1]), value=-1)
+    extension = prefill_runtime._extension(case["q"].device)
+    dispatched = []
+
+    def attn_direct_k(*args):
+        dispatched.append(args[-1])
+        return extension.attn_direct_k(*args)
+
+    monkeypatch.setattr(prefill_runtime, "_extension", lambda _device: SimpleNamespace(
+        attn_direct_k=attn_direct_k,
+        prep_v_direct_k=extension.prep_v_direct_k,
+        combine=extension.combine,
+    ))
+    _check(case, graph=True)
+    assert dispatched and set(dispatched) == {expected_splits}
+
+
+def test_long_prefill_direct_key_and_zero_workspace_transition(monkeypatch):
+    from types import SimpleNamespace
+    from atrex import flash_attn_varlen_func
+    from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
+
+    case = build_case(64, [2112, 2112], [16513, 16449], hq=8, hkv=1)
+    for name in ("q_descale", "k_descale", "v_descale"):
+        case[name] = None
+    expected = flash_attn_varlen_func(**case)
+    extension = prefill_runtime._extension(case["q"].device)
+    calls = []
+
+    def attn_direct_k(*args):
+        calls.append("direct_k")
+        return extension.attn_direct_k(*args)
+
+    def attn_direct_kv(*args):
+        calls.append("direct_kv")
+        return extension.attn_direct_kv(*args)
+
+    monkeypatch.setattr(prefill_runtime, "_extension", lambda _device: SimpleNamespace(
+        attn_direct_k=attn_direct_k,
+        attn_direct_kv=attn_direct_kv,
+        prep_v_direct_k=extension.prep_v_direct_k,
+        combine=extension.combine,
+    ))
+    # Per-request V scratch is ~4.05 MiB (total ~8.09 MiB):
+    # - 12 MiB: single-pass Direct-K
+    # - 6 MiB: bounded zero-copy sliced Direct-K (2 slices reusing 4.05 MiB)
+    # - 2 MiB: single-pass zero-workspace Direct-KV (0 B)
+    monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 12 * 1024 * 1024)
+    actual_dk = flash_attn_varlen_func(**case)
+    monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 6 * 1024 * 1024)
+    actual_sliced = flash_attn_varlen_func(**case)
+    monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 2 * 1024 * 1024)
+    actual_dkv = flash_attn_varlen_func(**case)
+    assert calls == ["direct_k", "direct_k", "direct_k", "direct_kv"]
+    torch.testing.assert_close(actual_dk.float(), expected.float(), atol=.01, rtol=.02)
+    torch.testing.assert_close(actual_sliced.float(), expected.float(), atol=0., rtol=0.)
+    torch.testing.assert_close(actual_dkv.float(), expected.float(), atol=.02, rtol=.03)
+
+
+@pytest.mark.parametrize("batch,max_kv", [(7, 16401), (12, 32801), (16, 65537)])
+def test_decode_q1_generalized_batch_and_long_kv_schedule(batch, max_kv):
+    lengths = [max_kv] + [257 + 13 * i for i in range(batch - 1)]
+    case = build_case(64, [1] * batch, lengths, hq=32, hkv=2)
+    _check(case, graph=True)
+
+
+@pytest.mark.parametrize("heads,page_size", [((8, 1), 64), ((24, 2), 64), ((24, 2), 256)])
+def test_prefill_imbalanced_lpt_order_and_ragged_splits(heads, page_size):
+    case = build_case(
+        page_size,
+        [43, 0, 189, 256, 61, 211],
+        [513, 0, 4097, 16513, 1025, 8193],
+        hq=heads[0], hkv=heads[1],
+    )
+    if page_size == 64:
+        case["k"] = case["k"].contiguous()
+        case["v"] = case["v"].contiguous()
+        names = profile_case(case)
+        assert any("atrex_ppu_order_lpt" in name for name in names)
+    _check(case, graph=True)

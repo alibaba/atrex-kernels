@@ -400,7 +400,9 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
 
   int bx = GROUPED ? blockIdx.x / (QUERY_HEADS / 4) : blockIdx.x;
   int req = -1, qbi = 0, nb_req = 0;
-  for (int r = 0; r < n_req; ++r) {
+  const int* req_order = DIRECT_K ? reinterpret_cast<const int*>(kscale) : nullptr;
+  for (int idx = 0; idx < n_req; ++idx) {
+    const int r = req_order ? req_order[idx] : idx;
     const int nb = ((cu_q[r + 1] - cu_q[r]) + MQ - 1) / MQ;
     if (bx < nb) { req = r; qbi = bx; nb_req = nb; break; }
     bx -= nb;
@@ -1276,7 +1278,7 @@ void launch_attn(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torc
           torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit) {
   const int n_req = (int)cu_q.size(0) - 1;
   const int n_tok = (int)out.size(0);
-  const int launch_nblk = n_req == 1 ? (n_tok + MQ - 1) / MQ : (int)nblk;
+  const int launch_nblk = nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ;
   const int smem = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
   static bool once = false;
   if (!once) {
@@ -1413,6 +1415,8 @@ void prep_v_direct_k(torch::Tensor value_cache, torch::Tensor block_table,
       (int)block_table.stride(0), (int)max_pages, kv_heads);
 }
 
+torch::Tensor build_lpt_request_order(torch::Tensor cu_q, torch::Tensor seq_lens, int64_t max_pages);
+
 template <int QUERY_HEADS, int KV_HEADS, bool SPLIT>
 void launch_prefill_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8,
                             torch::Tensor table, torch::Tensor cu_q, torch::Tensor seq_lens,
@@ -1421,7 +1425,7 @@ void launch_prefill_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor
   constexpr int smem = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
   const int n_req = (int)cu_q.size(0) - 1;
   const int n_tok = (int)out.size(0);
-  const int launch_nblk = n_req == 1 ? (n_tok + MQ - 1) / MQ : (int)nblk;
+  const int launch_nblk = nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ;
   const dim3 grid(launch_nblk * (QUERY_HEADS / 4), 1, nsplit);
   static const bool configured = [] {
     TORCH_CHECK(cudaFuncSetAttribute(atrex_ppu_attn<SPLIT, true, 4, QUERY_HEADS, KV_HEADS, true, true>,
@@ -1431,11 +1435,13 @@ void launch_prefill_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor
     return true;
   }();
   (void)configured;
+  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, max_pages);
+  const auto* order_ptr = reinterpret_cast<const float*>(order.defined() ? order.data_ptr<int>() : nullptr);
   kernel<<<grid, NTHREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const unsigned char*>(q.data_ptr()),
       reinterpret_cast<const unsigned char*>(raw_k.data_ptr()),
       reinterpret_cast<const unsigned char*>(v_fp8.data_ptr()),
-      nullptr, nullptr, cu_q.data_ptr<int>(), seq_lens.data_ptr<int>(),
+      order_ptr, nullptr, cu_q.data_ptr<int>(), seq_lens.data_ptr<int>(),
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), SPLIT ? partial.data_ptr<float>() : nullptr,
       n_req, (int)max_pages, n_tok, (int)nsplit, table.data_ptr<int>(), (int)table.stride(0));
 }
@@ -1459,17 +1465,30 @@ void attn_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8, to
   }
 }
 
+void attn_general_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8,
+                           torch::Tensor table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                           torch::Tensor out, torch::Tensor partial, int64_t max_pages,
+                           int64_t nblk, int64_t nsplit, int64_t kv_heads,
+                           torch::Tensor descales, double softmax_scale);
+
 void attn_air_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                         torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                         torch::Tensor out, torch::Tensor partial, int64_t nsplit,
                         torch::Tensor descales, double softmax_scale, bool compact);
+
+void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                    torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                    torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
+                    int64_t kv_heads, torch::Tensor descales, double softmax_scale);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("launch_plan", &launch_plan);
   m.def("prep_kv", &prep_kv);
   m.def("prep_v_direct_k", &prep_v_direct_k);
   m.def("attn_direct_k", &attn_direct_k);
+  m.def("attn_general_direct_k", &attn_general_direct_k);
   m.def("attn_air_direct_kv", &attn_air_direct_kv);
+  m.def("attn_direct_kv", &attn_direct_kv);
   m.def("attn", &attn);
   m.def("combine", &combine);
 }

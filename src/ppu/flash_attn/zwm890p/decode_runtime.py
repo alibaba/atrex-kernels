@@ -141,8 +141,8 @@ def _forward_validated(
                 num_splits = 64 if short_history else 96
             else:
                 num_splits = 48 if short_history else 64
-        elif max_seqlen_q == 1 and batch in (8, 16):
-            num_splits = 96 // batch
+        elif max_seqlen_q == 1 and 2 <= batch <= 16:
+            num_splits = max(4, min(32, 96 // batch))
     if num_splits == 0 and (query_heads, kv_heads, page_size) == (24, 2, 256) and max_seqlen_k >= 1024:
         if batch == 1 and total == max_seqlen_q:
             if max_seqlen_q == 1:
