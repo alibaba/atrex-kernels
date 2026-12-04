@@ -1,5 +1,6 @@
-"""Native paged FP8 prefill with invocation-local layout conversion and scratch."""
+"""Native paged FP8 prefill with Direct-K layout conversion and bounded scratch."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -25,48 +26,85 @@ def _extension(device):
     return _launch.build(device)
 
 
-def _default_splits(tokens, requests, max_seqlen_q, max_seqlen_k):
-    """Preserve the source revision's graph-static launch policy."""
-    if requests == 1 or max_seqlen_q > 16:
-        return 1
-    query_blocks = (tokens + 31) // 32 + requests
-    waves = (156 + query_blocks // 2) // query_blocks
-    splits = min(waves, 8) if waves >= 4 else 1
-    return max(splits, min((max_seqlen_k + 16383) // 16384, 8))
+@lru_cache(maxsize=None)
+def _compute_units(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
-def _page_view(tensor):
-    """Original zero-copy view of interleaved blocks as 64-token pages."""
-    num_blocks, block_size, num_heads, head_dim = map(int, tensor.shape)
-    block_elements = block_size * num_heads * head_dim
-    interleave = tensor.stride(0) // block_elements
-    subpages = block_size // 64
-    virtual_stride = interleave * subpages
-    if virtual_stride == 1 or num_blocks == 0:
-        return tensor, virtual_stride, subpages
-    page_elements = 64 * num_heads * head_dim
-    view = torch.as_strided(
-        tensor,
-        (virtual_stride * (num_blocks - 1) + subpages, 64, num_heads, head_dim),
-        (page_elements, num_heads * head_dim, head_dim, 1),
-        tensor.storage_offset(),
+# Reusable V-prep budget for Direct-K (2 GiB default; K uses 0 B via AIU direct
+# paging, so 2 GiB covers B=32x128K / B=64x64K at Hkv=2 or B=64x128K at Hkv=1
+# in a single global-LPT pass while preventing multi-tens-of-GiB spikes).
+_PREP_WORKSPACE_BYTES = int(os.environ.get("ATREX_PPU_PREFILL_WORKSPACE_BYTES", 2 * 1024**3))
+
+# Bounded Split-KV partial buffer budget (1 GiB default). When total Split-KV
+# partials exceed this budget, splits execute in bounded waves and fold into a
+# single FP32 accumulator via combine_accum.
+_PARTIAL_WORKSPACE_BYTES = int(os.environ.get("ATREX_PPU_PREFILL_PARTIAL_BYTES", 1024**3))
+
+# Optional maximum 64-token KV pages per MMA_PV accumulation chain (0 = disabled
+# by default to preserve migration latency and <=2 GiB scratch budgets; set e.g.
+# ATREX_PPU_PREFILL_MAX_CHAIN_PAGES=64 to cap each chain at 4,096 tokens on
+# long-context KV deployments that need bounded RTZ drift).
+_MAX_CHAIN_PAGES = int(os.environ.get("ATREX_PPU_PREFILL_MAX_CHAIN_PAGES", "0"))
+
+
+def _head_group(query_heads, kv_heads):
+    ratio = query_heads // kv_heads
+    if ratio % 4 == 0:
+        return 4
+    if ratio % 6 == 0:
+        return 6
+    return 2 if ratio % 2 == 0 else 1
+
+
+def _default_splits(
+    tokens, requests, max_seqlen_q, max_seqlen_k, *,
+    query_heads=0, kv_heads=0, page_size=0, compute_units=39,
+):
+    """Select a wave- and precision-aware Split-KV count from general geometry."""
+    del page_size
+    max_pages = max(1, (max_seqlen_k + 63) // 64)
+    precision_splits = (
+        (max_pages + _MAX_CHAIN_PAGES - 1) // _MAX_CHAIN_PAGES
+        if _MAX_CHAIN_PAGES > 0
+        else 1
     )
-    return view, virtual_stride, subpages
+    if query_heads <= 0 or kv_heads <= 0:
+        return min(max_pages, precision_splits)
+
+    prefix = max_seqlen_k - max_seqlen_q
+    wave2 = 2 * compute_units
+    uniform_q = max_seqlen_q >= 32 and tokens == requests * max_seqlen_q
+    if query_heads == 6 and kv_heads == 1:
+        q_blks = (tokens * 6 + 127) // 128 + (0 if uniform_q or requests <= 1 else requests)
+        ctas = max(1, q_blks)
+        wave = wave2
+    else:
+        hg = _head_group(query_heads, kv_heads)
+        q_blks = (tokens + 31) // 32 + (0 if uniform_q or requests <= 1 else requests)
+        ctas = max(1, q_blks * (query_heads // hg))
+        wave = compute_units if hg > 4 else wave2
+
+    wave_splits = 1
+    if prefix >= 8 * 1024 and ctas < 2 * wave:
+        target = 3 * wave if (prefix > 32 * 1024 and ctas <= wave) else 2 * wave
+        wave_splits = min(12, max(2, (target + ctas - 1) // ctas))
+    elif requests > 1 and max_seqlen_q <= 16:
+        query_blocks = (tokens + 31) // 32 + requests
+        waves = (2 * wave2 + query_blocks // 2) // query_blocks
+        splits = min(waves, 8) if waves >= 4 else 1
+        wave_splits = max(splits, min((max_seqlen_k + 16383) // 16384, 8))
+
+    return min(max_pages, max(wave_splits, precision_splits))
 
 
-def _remap_block_table(table, virtual_stride, subpages):
-    """Adapt only an internal table; never mutate vLLM's block_table."""
-    if virtual_stride == 1:
-        return table
-    remapped = torch.empty(
-        (table.shape[0], table.shape[1] * subpages),
-        dtype=torch.int32, device=table.device,
-    )
-    expanded = remapped.view(*table.shape, subpages)
-    expanded.copy_(table.unsqueeze(-1)).mul_(virtual_stride)
-    if subpages > 1:
-        expanded.add_(torch.arange(subpages, dtype=torch.int32, device=table.device))
-    return remapped
+def _fill_descales(descales, sources):
+    if descales.numel():
+        for index, scale in enumerate(sources):
+            if scale is None:
+                descales[index].fill_(1.0)
+            else:
+                descales[index].copy_(scale)
 
 
 def forward(
@@ -81,8 +119,6 @@ def forward(
     from .prefill_contract import validate
 
     validate(_normalized_call(locals()))
-    key_view, virtual_stride, subpages = _page_view(k)
-    value_view = _page_view(v)[0]
     if cu_seqlens_k is not None:
         raise NotImplementedError("PPU attention requires paged KV and seqused_k")
     requests = cu_seqlens_q.numel() - 1
@@ -110,42 +146,221 @@ def forward(
     if max_seqlen_k == 0:
         out.zero_()
         return out, None
-    # Keep the existing long-prefill policy. Short-Q calls may split the KV
-    # range; all requests are processed without host-side batch partitioning.
-    if num_splits == 0:
-        num_splits = _default_splits(q.shape[0], requests, max_seqlen_q, max_seqlen_k)
-    num_splits = min(num_splits, max(1, (max_seqlen_k + 63) // 64))
+
+    page_size, kv_heads = k.shape[1], k.shape[2]
+    kv_groups = requests * kv_heads
+    scale_value = 0.0625 if softmax_scale is None else float(softmax_scale)
+    if (num_splits == 0 and max_seqlen_q == 16 and q.shape[0] == 16 * requests
+            and 1 <= kv_groups <= 256 and q.shape[1] == 16 * kv_heads
+            and page_size >= 64 and (page_size & (page_size - 1)) == 0
+            and max_seqlen_k >= 16 * 1024 and scale_value == 0.0625
+            and q.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0
+            and q_descale is None and k_descale is None and v_descale is None):
+        from .decode_runtime import _forward_validated
+
+        max_pages_dec = max(1, (max_seqlen_k + 63) // 64)
+        precision_dec = (
+            (max_pages_dec + _MAX_CHAIN_PAGES - 1) // _MAX_CHAIN_PAGES
+            if _MAX_CHAIN_PAGES > 0
+            else 1
+        )
+        wave_target = 38 if max_seqlen_k <= 32 * 1024 + 16 else 192
+        wave_dec = max(1, (wave_target + kv_groups - 1) // kv_groups)
+        splits = min(19, max(wave_dec, precision_dec))
+        if splits == 1:
+            out.zero_()
+        out = _forward_validated(
+            q, k, v, cu_seqlens_q, seqused_k, max_seqlen_q, max_seqlen_k,
+            page_table, 0.0625, out, q_descale, k_descale, v_descale, splits,
+        )
+        return out, None
+
+    compute_units = _compute_units(q.device)
+    automatic_splits = num_splits == 0
+    if automatic_splits:
+        num_splits = _default_splits(
+            q.shape[0], requests, max_seqlen_q, max_seqlen_k,
+            query_heads=q.shape[1], kv_heads=kv_heads, page_size=page_size,
+            compute_units=compute_units,
+        )
     extension = _extension(q.device)
     max_pages = (max_seqlen_k + 63) // 64
-    remapped_table = _remap_block_table(page_table, virtual_stride, subpages)
-    # Preserve the original prep_kv layout and native argument contract.
-    kv_heads = k.shape[2]
-    descales = torch.empty((0,), dtype=torch.float32, device=q.device)
-    if any(scale is not None for scale in (q_descale, k_descale, v_descale)):
-        descales = torch.empty((3, requests, kv_heads), dtype=torch.float32, device=q.device)
-        for index, scale in enumerate((q_descale, k_descale, v_descale)):
-            if scale is None:
-                descales[index].fill_(1.0)
-            else:
-                descales[index].copy_(scale)
-    packed_k = torch.empty(requests * kv_heads * max_pages * 16384, dtype=torch.uint8, device=q.device)
-    packed_v = torch.empty_like(packed_k)
-    k_scale = torch.empty(requests * kv_heads * max_pages, dtype=torch.float32, device=q.device)
-    v_amax = torch.empty(requests * kv_heads * 256, dtype=torch.float32, device=q.device)
-    partial = torch.empty(
-        num_splits * q.shape[0] * q.shape[1] * 272 if num_splits > 1 else 0,
-        dtype=torch.float32, device=q.device,
+    num_splits = min(num_splits, max(1, max_pages))
+
+    scales = (q_descale, k_descale, v_descale)
+    scaled = any(scale is not None for scale in scales)
+    descale_shape = (3, requests, kv_heads) if scaled else (0,)
+    heads = (q.shape[1], kv_heads)
+    row_blocks = (q.shape[0] * 6 + 127) // 128 if heads == (6, 1) else (q.shape[0] + 31) // 32
+    query_blocks = row_blocks if requests == 1 else (row_blocks + requests)
+    k_direct_aligned = (k.data_ptr() | k.stride(0) | k.stride(1) | k.stride(2)) % 128 == 0
+    v_direct_aligned = (v.data_ptr() | v.stride(0) | v.stride(1) | v.stride(2)) % 128 == 0
+    aligned_128 = k_direct_aligned and v_direct_aligned
+    unit_scale_fast = (
+        heads in ((8, 1), (32, 2)) and not scaled and scale_value == 0.0625
     )
-    out.zero_()
-    extension.prep_kv(
-        key_view, value_view, remapped_table, seqused_k,
-        packed_k, packed_v, k_scale, v_amax, max_pages,
+
+    single_split_floats = q.shape[0] * q.shape[1] * 272
+    single_split_bytes = single_split_floats * 4
+    multi_wave = (
+        num_splits > 1
+        and single_split_bytes > 0
+        and num_splits * single_split_bytes > _PARTIAL_WORKSPACE_BYTES
     )
-    extension.attn(
-        q, packed_k, packed_v, k_scale, v_amax, cu_seqlens_q, seqused_k,
-        out, partial, max_pages, (q.shape[0] + 31) // 32 + requests, num_splits,
-        kv_heads, descales, softmax_scale,
+    if multi_wave:
+        wave_splits = max(
+            1, (_PARTIAL_WORKSPACE_BYTES - single_split_bytes) // single_split_bytes
+        )
+        partial = torch.empty(
+            wave_splits * single_split_floats, dtype=torch.float32, device=q.device
+        )
+        acc_part = torch.empty(
+            single_split_floats, dtype=torch.float32, device=q.device
+        )
+    else:
+        wave_splits = num_splits
+        partial = torch.empty(
+            num_splits * single_split_floats if num_splits > 1 else 0,
+            dtype=torch.float32, device=q.device,
+        )
+        acc_part = None
+
+    descales = torch.empty(descale_shape, dtype=torch.float32, device=q.device)
+    _fill_descales(descales, scales)
+    if num_splits <= 1:
+        out.zero_()
+
+    def _run_waves(launch_wave, wave_cu_q):
+        if not multi_wave:
+            launch_wave(())
+            return
+        for split_offset in range(0, num_splits, wave_splits):
+            cnt = min(wave_splits, num_splits - split_offset)
+            launch_wave((split_offset, cnt))
+            extension.combine_accum(
+                partial, acc_part, cnt, split_offset == 0,
+                wave_cu_q, q.shape[0], q.shape[1],
+            )
+
+    def _finalize():
+        if multi_wave:
+            extension.combine(acc_part, out, 1, cu_seqlens_q)
+        elif num_splits > 1:
+            extension.combine(partial, out, num_splits, cu_seqlens_q)
+
+    req_v_bytes = kv_heads * max_pages * 16384
+    packed_pages = requests * kv_heads * max_pages
+    packed_bytes = requests * req_v_bytes
+
+    if heads == (6, 1):
+        v_cta_reuse = (max_seqlen_q * 6 + 127) // 128
+    else:
+        ratio = q.shape[1] // kv_heads
+        hg = _head_group(q.shape[1], kv_heads)
+        v_cta_reuse = ((max_seqlen_q + 31) // 32) * (ratio // hg)
+
+    low_reuse_high_batch = (
+        automatic_splits and requests >= 16 and v_cta_reuse <= 4
+        and max_seqlen_k >= 16 * 1024 and q.shape[0] <= requests * max_seqlen_q
     )
-    if num_splits > 1:
-        extension.combine(partial, out, num_splits)
+    single_req_exceeds_budget = req_v_bytes > _PREP_WORKSPACE_BYTES
+
+    if aligned_128 and (low_reuse_high_batch or single_req_exceeds_budget):
+        full_blocks = row_blocks + requests
+        _run_waves(
+            lambda extra: extension.attn_direct_kv(
+                q, k, v, page_table, cu_seqlens_q, seqused_k, out,
+                partial, full_blocks, num_splits, kv_heads, descales, scale_value,
+                *extra,
+            ),
+            cu_seqlens_q,
+        )
+        _finalize()
+        return out, None
+
+    if k_direct_aligned and packed_bytes > _PREP_WORKSPACE_BYTES and requests > 1:
+        step = max(1, _PREP_WORKSPACE_BYTES // req_v_bytes)
+        packed_v = torch.empty(step * req_v_bytes, dtype=torch.uint8, device=q.device)
+        if packed_v.data_ptr() % 128 == 0:
+            for r0 in range(0, requests, step):
+                r1 = min(requests, r0 + step)
+                cnt_req = r1 - r0
+                sub_v = packed_v[: cnt_req * req_v_bytes]
+                sub_table = page_table[r0:r1]
+                sub_cu = cu_seqlens_q[r0 : r1 + 1]
+                sub_seq = seqused_k[r0:r1]
+                if heads == (6, 1):
+                    sub_blocks = max(1, min((q.shape[0] * 6 + 127) // 128 + cnt_req,
+                                            cnt_req * ((max_seqlen_q * 6 + 127) // 128)))
+                else:
+                    sub_blocks = max(1, min((q.shape[0] + 31) // 32 + cnt_req,
+                                            cnt_req * ((max_seqlen_q + 31) // 32)))
+                extension.prep_v_direct_k(v, sub_table, sub_seq, sub_v, max_pages)
+                if unit_scale_fast:
+                    _run_waves(
+                        lambda extra: extension.attn_direct_k(
+                            q, k, sub_v, sub_table, sub_cu, sub_seq,
+                            out, partial, max_pages, sub_blocks, num_splits,
+                            *extra,
+                        ),
+                        sub_cu,
+                    )
+                else:
+                    sub_desc = descales[:, r0:r1].contiguous() if scaled else descales
+                    _run_waves(
+                        lambda extra: extension.attn_general_direct_k(
+                            q, k, sub_v, sub_table, sub_cu, sub_seq,
+                            out, partial, max_pages, sub_blocks, num_splits,
+                            kv_heads, sub_desc, scale_value, *extra,
+                        ),
+                        sub_cu,
+                    )
+            _finalize()
+            return out, None
+
+    full_q_tiles = (
+        max_seqlen_q % 32 == 0 and q.shape[0] == max_seqlen_q * requests
+        and heads != (6, 1)
+    )
+    if full_q_tiles:
+        query_blocks = q.shape[0] // 32
+
+    packed_v = torch.empty(packed_bytes, dtype=torch.uint8, device=q.device)
+    if k_direct_aligned and packed_v.data_ptr() % 128 == 0:
+        extension.prep_v_direct_k(v, page_table, seqused_k, packed_v, max_pages)
+        if unit_scale_fast:
+            _run_waves(
+                lambda extra: extension.attn_direct_k(
+                    q, k, packed_v, page_table, cu_seqlens_q, seqused_k,
+                    out, partial, max_pages, query_blocks, num_splits, *extra,
+                ),
+                cu_seqlens_q,
+            )
+        else:
+            _run_waves(
+                lambda extra: extension.attn_general_direct_k(
+                    q, k, packed_v, page_table, cu_seqlens_q, seqused_k,
+                    out, partial, max_pages, query_blocks, num_splits,
+                    kv_heads, descales, scale_value, *extra,
+                ),
+                cu_seqlens_q,
+            )
+    else:
+        packed_k = torch.empty_like(packed_v)
+        k_scale = torch.empty(packed_pages, dtype=torch.float32, device=q.device)
+        v_amax = torch.empty(requests * kv_heads * 256, dtype=torch.float32, device=q.device)
+        extension.prep_kv(
+            k, v, page_table, seqused_k,
+            packed_k, packed_v, k_scale, v_amax, max_pages,
+        )
+        _run_waves(
+            lambda extra: extension.attn(
+                q, packed_k, packed_v, k_scale, v_amax, cu_seqlens_q, seqused_k,
+                out, partial, max_pages, query_blocks, num_splits,
+                kv_heads, descales, scale_value, *extra,
+            ),
+            cu_seqlens_q,
+        )
+
+    _finalize()
     return out, None

@@ -1,5 +1,4 @@
 #include "prefill_common.cuh"
-
 // ==================================================================================== KERNEL 0
 // GLOBAL per-(request, channel) amax of V.  This pass exists so that `v_scale` does NOT depend on the
 // page, so the same V scale is valid across the full KV sweep.
@@ -255,39 +254,71 @@ __global__ __launch_bounds__(NTHREADS) void atrex_ppu_prep(
 
 // Raw-FP8 prep performs layout conversion only. Identity K/V scales are folded
 // into the attention math, so no scale metadata is materialised here.
-__device__ __forceinline__ u32 prep_v_word(
-    const unsigned char* values, int channel, int word_index) {
-  const int first_kv = 32 * (word_index >> 3) + 16 * (word_index & 1) +
-                       4 * ((word_index >> 1) & 3);
-  const unsigned char* source = values + first_kv * HEAD_DIM + channel;
-  return pack4(source[0], source[HEAD_DIM], source[2 * HEAD_DIM], source[3 * HEAD_DIM]);
+template <bool DIRECT_K>
+__device__ __forceinline__ int prep_v_stage_offset(int token, int channel) {
+  // Keep each 16-byte vector aligned and distribute token groups across banks.
+  const int bank_group = DIRECT_K ? (((token >> 2) & 1) | ((token >> 3) & 6)) : ((token >> 3) & 7);
+  return token * HEAD_DIM + (channel ^ (16 * bank_group));
 }
 
-__device__ __forceinline__ void prep_store_v_page(
-    unsigned char* destination, const unsigned char* values, int channel) {
-  const int local_row = channel & 15;
-  const int row_quarter = local_row >> 2;
-  int base = (channel >> 5) * 1024 + ((channel >> 4) & 1) * 256;
-  base += 64 * row_quarter + 32 * (local_row & 1) + 512 * ((local_row >> 1) & 1);
+__device__ __forceinline__ uint4 prep_v_transpose(uint4 rows) {
+  const u32 low_xy = __byte_perm(rows.x, rows.y, 0x5410);
+  const u32 high_xy = __byte_perm(rows.x, rows.y, 0x7632);
+  const u32 low_zw = __byte_perm(rows.z, rows.w, 0x5410);
+  const u32 high_zw = __byte_perm(rows.z, rows.w, 0x7632);
+  return make_uint4(__byte_perm(low_xy, low_zw, 0x6420), __byte_perm(low_xy, low_zw, 0x7531),
+                    __byte_perm(high_xy, high_zw, 0x6420), __byte_perm(high_xy, high_zw, 0x7531));
+}
+
+template <bool DIRECT_K>
+__device__ __forceinline__ uint4 prep_v_quad(const unsigned char* values, int channel, int word) {
+  const int first = 32 * (word >> 3) + 16 * (word & 1) + 4 * ((word >> 1) & 3);
+  const int token_base = first & ~15;
+  const int within = first & 15;
+  u32 rows[4];
 #pragma unroll
-  for (int chunk = 0; chunk < 8; ++chunk) {
+  for (int row = 0; row < 4; ++row) {
+    const int token = DIRECT_K ? token_base + direct_key_token(within + row) : first + row;
+    rows[row] = *reinterpret_cast<const u32*>(values + prep_v_stage_offset<DIRECT_K>(token, channel));
+  }
+  return prep_v_transpose(make_uint4(rows[0], rows[1], rows[2], rows[3]));
+}
+
+template <bool DIRECT_K>
+__device__ __forceinline__ void prep_store_v_vector(unsigned char* destination,
+                                                        const unsigned char* values, int tid) {
+  static_assert(PAGE == 64 && HEAD_DIM == 256 && NTHREADS == 256);
+  // Adjacent lanes write adjacent 8-byte chunks for each group of four channels.
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int vector = pass * NTHREADS + tid;
+    const int chunk = vector & 7;
+    const int channel = (vector >> 3) * 4;
+    const int row_quarter = (channel & 15) >> 2;
     int first_word = 8 * (chunk >> 2) + 4 * (chunk & 1) + ((chunk >> 1) & 1);
     first_word ^= (row_quarter & 1) | ((row_quarter & 2) << 2);
-    const u32 first = prep_v_word(values, channel, first_word);
-    const u32 second = prep_v_word(values, channel, first_word + 2);
-    *reinterpret_cast<uint2*>(destination + 2 * (base + 4 * chunk)) =
-        make_uint2(first, second);
+    const uint4 first = prep_v_quad<DIRECT_K>(values, channel, first_word);
+    const uint4 second = prep_v_quad<DIRECT_K>(values, channel, first_word + 2);
+    const int base = (channel >> 5) * 1024 + ((channel >> 4) & 1) * 256 + 64 * row_quarter;
+    unsigned char* out = destination + 2 * (base + 4 * chunk);
+    *reinterpret_cast<uint2*>(out) = make_uint2(first.x, second.x);
+    *reinterpret_cast<uint2*>(out + 64) = make_uint2(first.y, second.y);
+    *reinterpret_cast<uint2*>(out + 1024) = make_uint2(first.z, second.z);
+    *reinterpret_cast<uint2*>(out + 1088) = make_uint2(first.w, second.w);
   }
 }
 
-template <bool MULTI_HEAD = false>
+template <bool MULTI_HEAD = false, bool DIRECT_K = false>
 __global__ __launch_bounds__(NTHREADS) void atrex_ppu_prep_raw(
     const unsigned char* __restrict__ key_cache,
     const unsigned char* __restrict__ value_cache,
     const int* __restrict__ block_table, const int* __restrict__ seq_lens,
     unsigned char* __restrict__ k_fp8, unsigned char* __restrict__ v_fp8,
     float* __restrict__ kscale, float* __restrict__ vamax,
-    int bt_stride, int max_pages, int kv_heads) {
+    int bt_stride, int max_pages, int kv_heads,
+    int64_t k_block_stride, int64_t k_row_stride, int64_t k_head_stride,
+    int64_t v_block_stride, int64_t v_row_stride, int64_t v_head_stride,
+    int subpages) {
   const int head_count = MULTI_HEAD ? kv_heads : 1;
   const int req = blockIdx.y / head_count;
   const int kv_head = MULTI_HEAD ? blockIdx.y % head_count : 0;
@@ -297,43 +328,59 @@ __global__ __launch_bounds__(NTHREADS) void atrex_ppu_prep_raw(
   __align__(16) __shared__ unsigned char Vs[PAGE * HEAD_DIM];
 
   for (int p = blockIdx.x; p < n_pages; p += gridDim.x) {
-    const int pid = block_table[req * bt_stride + p];
-    const unsigned char* kp = key_cache + ((size_t)pid * PAGE * head_count + kv_head) * HEAD_DIM;
-    const unsigned char* vp = value_cache + ((size_t)pid * PAGE * head_count + kv_head) * HEAD_DIM;
-    unsigned char* kdst = k_fp8 + ((size_t)blockIdx.y * max_pages + p) * KPAGE_BYTES;
+    const int pid = subpages == 1 ? block_table[req * bt_stride + p]
+                                  : block_table[req * bt_stride + p / subpages];
+    const int sub = subpages == 1 ? 0 : (p % subpages);
+    const unsigned char* vp = value_cache + (size_t)pid * v_block_stride
+                              + (size_t)kv_head * v_head_stride
+                              + (size_t)(sub * PAGE) * v_row_stride;
     unsigned char* vdst = v_fp8 + ((size_t)blockIdx.y * max_pages + p) * VPAGE_BYTES;
 
-    const int kv = tid >> 2, ka = tid & 3;
+    if constexpr (!DIRECT_K) {
+      const unsigned char* kp = key_cache + (size_t)pid * k_block_stride
+                                + (size_t)kv_head * k_head_stride
+                                + (size_t)(sub * PAGE) * k_row_stride;
+      unsigned char* kdst = k_fp8 + ((size_t)blockIdx.y * max_pages + p) * KPAGE_BYTES;
+      // Four 4-byte words with an 8-byte source stride form one contiguous
+      // vector in the swizzled K tile. The other four words form its companion.
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const uint2 code = *reinterpret_cast<const uint2*>(
-          kp + kv * head_count * HEAD_DIM + ka * 8 + j * 32);
-      const int dimension = 32 * j + 8 * ka;
-      reinterpret_cast<u32*>(kdst)[k_ldmatrix_page_halfword(kv, dimension) / 2] = code.x;
-      reinterpret_cast<u32*>(kdst)[k_ldmatrix_page_halfword(kv, dimension + 4) / 2] = code.y;
+      for (int group = tid; group < PAGE * HEAD_DIM / 32; group += NTHREADS) {
+        const int token = group / (HEAD_DIM / 32);
+        const int dimension = (group % (HEAD_DIM / 32)) * 32;
+        const unsigned char* source = kp + (size_t)token * k_row_stride + dimension;
+        const uint4 first = *reinterpret_cast<const uint4*>(source);
+        const uint4 second = *reinterpret_cast<const uint4*>(source + 16);
+        auto* packed = reinterpret_cast<u16*>(kdst);
+        *reinterpret_cast<uint4*>(packed + k_ldmatrix_page_halfword(token, dimension)) =
+            make_uint4(first.x, first.z, second.x, second.z);
+        *reinterpret_cast<uint4*>(packed + k_ldmatrix_page_halfword(token, dimension + 4)) =
+            make_uint4(first.y, first.w, second.y, second.w);
+      }
     }
     if ((p + 1) * PAGE <= kv_len) {
 #pragma unroll
       for (int c = 0; c < (PAGE * HEAD_DIM) / (NTHREADS * 16); ++c) {
         const int e = (c * NTHREADS + tid) * 16;
-        *reinterpret_cast<uint4*>(Vs + e) = *reinterpret_cast<const uint4*>(
-            vp + (e / HEAD_DIM) * head_count * HEAD_DIM + e % HEAD_DIM);
+        const int staged = prep_v_stage_offset<DIRECT_K>(e / HEAD_DIM, e % HEAD_DIM);
+        *reinterpret_cast<uint4*>(Vs + staged) = *reinterpret_cast<const uint4*>(
+            vp + (size_t)(e / HEAD_DIM) * v_row_stride + e % HEAD_DIM);
       }
     } else {
       // Mask before PV: zero attention weights do not suppress NaN V padding.
 #pragma unroll
       for (int c = 0; c < (PAGE * HEAD_DIM) / (NTHREADS * 16); ++c) {
         const int e = (c * NTHREADS + tid) * 16;
+        const int staged = prep_v_stage_offset<DIRECT_K>(e / HEAD_DIM, e % HEAD_DIM);
         uint4 value = make_uint4(0, 0, 0, 0);
         if (p * PAGE + e / HEAD_DIM < kv_len) {
           value = *reinterpret_cast<const uint4*>(
-              vp + (e / HEAD_DIM) * head_count * HEAD_DIM + e % HEAD_DIM);
+              vp + (size_t)(e / HEAD_DIM) * v_row_stride + e % HEAD_DIM);
         }
-        *reinterpret_cast<uint4*>(Vs + e) = value;
+        *reinterpret_cast<uint4*>(Vs + staged) = value;
       }
     }
     __syncthreads();
-    prep_store_v_page(vdst, Vs, tid);
+    prep_store_v_vector<DIRECT_K>(vdst, Vs, tid);
     __syncthreads();
   }
 }
@@ -346,20 +393,25 @@ __global__ __launch_bounds__(NTHREADS) void atrex_ppu_prep_raw(
 // (q-block, slice) pair, snapped to PAGE granularity because the page loop carries a barrier. Each
 // slice keeps its own reference max and writes fp32 (O_s, m_s, l_s); atrex_ppu_comb merges them. SPLIT=0
 // constant-folds every line of that away.
-template <int SPLIT, bool GROUPED = false, int QK_BUNDLE = 4>
+template <int SPLIT, bool GROUPED = false, int QK_BUNDLE = 4,
+          int QUERY_HEADS = NHEADS, int KV_HEADS = 1, bool LINEAR_AIU = false, bool DIRECT_K = false>
 __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
     const unsigned char* __restrict__ q, const unsigned char* __restrict__ k_fp8,
     const unsigned char* __restrict__ v_fp8, const float* __restrict__ kscale,
     const float* __restrict__ vamax, const int* __restrict__ cu_q,
     const int* __restrict__ seq_lens, __nv_bfloat16* __restrict__ out,
-    float* __restrict__ o_part, int n_req, int max_pages, int n_tok, int nsplit) {
-  extern __shared__ unsigned char sm[];
+    float* __restrict__ o_part, int n_req, int max_pages, int n_tok, int nsplit,
+    RawPrefillCache raw, int split_offset = 0) {
+  static_assert(!DIRECT_K || LINEAR_AIU);
+  extern __shared__ __align__(128) unsigned char sm[];
   unsigned char* Ks = sm;
   unsigned char* Vs = sm + NBUF * KPAGE_BYTES;
 
-  int bx = GROUPED ? blockIdx.x / (NHEADS / 4) : blockIdx.x;
+  int bx = GROUPED ? blockIdx.x / (QUERY_HEADS / 4) : blockIdx.x;
   int req = -1, qbi = 0, nb_req = 0;
-  for (int r = 0; r < n_req; ++r) {
+  const int* req_order = raw.request_order;
+  for (int idx = 0; idx < n_req; ++idx) {
+    const int r = req_order ? req_order[idx] : idx;
     const int nb = ((cu_q[r + 1] - cu_q[r]) + MQ - 1) / MQ;
     if (bx < nb) { req = r; qbi = bx; nb_req = nb; break; }
     bx -= nb;
@@ -387,7 +439,10 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int unit = warp >> 1, wq = warp & 1;   // head within the CTA / which 16-row half
-  const int head = (GROUPED ? blockIdx.x % (NHEADS / 4) : blockIdx.y) * 4 + unit;
+  const int head_group = GROUPED ? blockIdx.x % (QUERY_HEADS / 4) : blockIdx.y;
+  const int head = head_group * 4 + unit;
+  const int kv_head = KV_HEADS == 1 ? 0 : head_group / (QUERY_HEADS / KV_HEADS / 4);
+  const int packed_request = req * KV_HEADS + kv_head;
   const int lq = lane >> 2, la = lane & 3;         // A side: row group / k group
   const int lp = lane >> 3, lb = (lane >> 2) & 1;  // B side: row index is lb + 2*(r>>1) + 4*lp
 
@@ -415,8 +470,8 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
   const int sl = SPLIT ? (int)blockIdx.z : 0;
   int p_lo = 0, p_hi = last_page;
   if (SPLIT) {
-    const int pps = (n_pages + nsplit - 1) / nsplit;
-    p_lo = sl * pps;
+    const int pps = max(min(n_pages, 16), (n_pages + nsplit - 1) / nsplit);
+    p_lo = (split_offset + sl) * pps;
     p_hi = min(p_lo + pps - 1, last_page);
   }
   // THE PAGE LOOP RUNS ON A RELATIVE INDEX pg = p - p_lo, with the K/V/scale bases pre-offset by p_lo
@@ -431,22 +486,31 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
   const int first_mask_page = bp >= 0 ? min(bp / PAGE, (kv_len - kv_lo) / PAGE) : -1;
 
   // ------------------------------------------------------------- Q: raw E4M3 fragment loads
-  const unsigned char* qbase = q + (size_t)q_start * NHEADS * HEAD_DIM + head * HEAD_DIM;
+  const unsigned char* qbase = q + (size_t)q_start * QUERY_HEADS * HEAD_DIM + head * HEAD_DIM;
   const int rowa = min(q0 + wq * MW + 2 * lq, q_len - 1);
   const int rowb = min(q0 + wq * MW + 2 * lq + 1, q_len - 1);
 
   u32 qf[KSTEPS][4];
 #pragma unroll
   for (int ks = 0; ks < KSTEPS; ++ks) {
-    const int d0 = ks * 32 + la * 8;
-    const uint2 a = *reinterpret_cast<const uint2*>(
-        qbase + (size_t)rowa * NHEADS * HEAD_DIM + d0);
-    const uint2 b = *reinterpret_cast<const uint2*>(
-        qbase + (size_t)rowb * NHEADS * HEAD_DIM + d0);
-    qf[ks][0] = a.x;  // row even, d&7 = 0..3
-    qf[ks][1] = b.x;  // row odd,  d&7 = 0..3
-    qf[ks][2] = a.y;  // row even, d&7 = 4..7
-    qf[ks][3] = b.y;  // row odd,  d&7 = 4..7
+    const auto* a = qbase + (size_t)rowa * QUERY_HEADS * HEAD_DIM + ks * 32;
+    const auto* b = qbase + (size_t)rowb * QUERY_HEADS * HEAD_DIM + ks * 32;
+    if constexpr (DIRECT_K) {
+      // Raw AIU K pairs with the native A fragment: two groups of four
+      // channels from opposite 16-channel slabs of the contraction tile.
+      const int channel = 4 * la;
+      qf[ks][0] = *reinterpret_cast<const u32*>(a + channel);
+      qf[ks][1] = *reinterpret_cast<const u32*>(b + channel);
+      qf[ks][2] = *reinterpret_cast<const u32*>(a + channel + 16);
+      qf[ks][3] = *reinterpret_cast<const u32*>(b + channel + 16);
+    } else {
+      const uint2 even = *reinterpret_cast<const uint2*>(a + 8 * la);
+      const uint2 odd = *reinterpret_cast<const uint2*>(b + 8 * la);
+      qf[ks][0] = even.x;
+      qf[ks][1] = odd.x;
+      qf[ks][2] = even.y;
+      qf[ks][3] = odd.y;
+    }
   }
 
   // ------------------------------------------------------------------------------ accumulators
@@ -466,21 +530,44 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
 #endif
 
   // bases pre-offset to this slice's first page, so the loop indexes them by the relative page
-  const unsigned char* kg = k_fp8 + ((size_t)req * max_pages + p_lo) * KPAGE_BYTES;
-  const unsigned char* vg = v_fp8 + ((size_t)req * max_pages + p_lo) * VPAGE_BYTES;
+  const unsigned char* kg = DIRECT_K ? k_fp8 + (size_t)kv_head * raw.k_head_stride :
+      k_fp8 + ((size_t)packed_request * max_pages + p_lo) * KPAGE_BYTES;
+  const unsigned char* vg = v_fp8 + ((size_t)packed_request * max_pages + p_lo) * VPAGE_BYTES;
+  const int* pages = DIRECT_K ? raw.table + (size_t)req * raw.table_stride : nullptr;
+  const int copy_warp = LINEAR_AIU ? __shfl_sync(0xffffffffu, warp, 0) : -1;
 #define STAGE_NC(buf, page)                                                            \
   do {                                                                                 \
     const unsigned char* _ks = kg + (size_t)(npg - (page))*KPAGE_BYTES;                 \
     const unsigned char* _vs = vg + (size_t)(npg - (page))*VPAGE_BYTES;                 \
     unsigned char* _kd = Ks + (buf)*KPAGE_BYTES;                                       \
     unsigned char* _vd = Vs + (buf)*VPAGE_BYTES;                                       \
-    _Pragma("unroll") for (int c = 0; c < KPAGE_BYTES / (NTHREADS * 16); ++c) {         \
-      const int _o = (c * NTHREADS + tid) * 16;                                        \
-      cp_async16(_kd + _o, _ks + _o);                                                  \
-    }                                                                                  \
-    _Pragma("unroll") for (int c = 0; c < VPAGE_BYTES / (NTHREADS * 16); ++c) {         \
-      const int _o = (c * NTHREADS + tid) * 16;                                        \
-      cp_async16(_vd + _o, _vs + _o);                                                  \
+    if constexpr (LINEAR_AIU) {                                                        \
+      if (copy_warp == 0) {                                                           \
+        if constexpr (DIRECT_K) {                                                    \
+          const int logical_page = p_lo + npg - (page);                              \
+          const int physical_page = raw.subpages == 1                                \
+              ? __ldg(pages + logical_page)                                          \
+              : __ldg(pages + logical_page / raw.subpages);                          \
+          const int sub = raw.subpages == 1 ? 0 : (logical_page % raw.subpages);     \
+          const int valid_rows = min(PAGE, kv_len - logical_page * PAGE);             \
+          const size_t page_offset = (size_t)physical_page * raw.k_block_stride      \
+                                     + (size_t)(sub * PAGE) * raw.k_row_stride;      \
+          direct_stage_key_dyn(_kd, kg + page_offset, valid_rows,                    \
+                               static_cast<unsigned long long>(raw.k_row_stride));   \
+        } else {                                                                     \
+          aiu_stage_packed_page(_kd, _ks);                                            \
+        }                                                                            \
+        aiu_stage_packed_page(_vd, _vs);                                              \
+      }                                                                                \
+    } else {                                                                           \
+      _Pragma("unroll") for (int c = 0; c < KPAGE_BYTES / (NTHREADS * 16); ++c) {       \
+        const int _o = (c * NTHREADS + tid) * 16;                                      \
+        cp_async16(_kd + _o, _ks + _o);                                                \
+      }                                                                                \
+      _Pragma("unroll") for (int c = 0; c < VPAGE_BYTES / (NTHREADS * 16); ++c) {       \
+        const int _o = (c * NTHREADS + tid) * 16;                                      \
+        cp_async16(_vd + _o, _vs + _o);                                                \
+      }                                                                                \
     }                                                                                  \
   } while (0)
 
@@ -607,7 +694,8 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
       if (pg > npg) continue;
     const unsigned char* Kb = Ks + (pg & (NBUF - 1)) * KPAGE_BYTES;
     const unsigned char* Vb = Vs + (pg & (NBUF - 1)) * VPAGE_BYTES;
-    const u32 key_block = static_cast<u32>(reinterpret_cast<uintptr_t>(Kb) / 16);
+    const u32 key_block = DIRECT_K ? static_cast<u32>(__cvta_generic_to_shared(Kb) >> 4) :
+        static_cast<u32>(reinterpret_cast<uintptr_t>(Kb) / 16);
     const u32 value_block = static_cast<u32>(reinterpret_cast<uintptr_t>(Vb) / 16);
 #if !SPG4
     const float aa = 0.0625f * 1.4426950408889634f;
@@ -620,11 +708,10 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
     }
 #pragma unroll
     for (int step = 0; step < KSTEPS; ++step) {
-      const int base_offset = 8192 + 4096 * (step >> 2) + 32 * (step & 3);
       u32 first_key[4];
       u32 second_key[4];
-      load_k_ldmatrix(first_key, key_block + base_offset / 16);
-      load_k_ldmatrix(second_key, key_block + base_offset / 16 + 128);
+      load_prefill_key<DIRECT_K>(first_key, key_block, step, 2);
+      load_prefill_key<DIRECT_K>(second_key, key_block, step, 3);
       MMA_E4M3(page_scores[2], qf[step], first_key);
       MMA_E4M3(page_scores[3], qf[step], second_key);
     }
@@ -635,17 +722,21 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
       for (int tile = 2; tile < 4; ++tile) {
         const int mask_limit = page_mask_limit - tile * 16;
 #pragma unroll
-        for (int element = 0; element < 8; ++element)
-          if (2 * (element >> 2) + (element & 1) - ((element >> 1) & 1) > mask_limit ||
-              4 * la + 2 * (element >> 2) + (element & 1) >= kv_len - kv_lo - physical_page * PAGE - tile * 16)
+        for (int element = 0; element < 8; ++element) {
+          const int logical = 4 * la + 2 * (element >> 2) + (element & 1);
+          const int key = DIRECT_K ? direct_key_token(logical) : logical;
+          if (key - 4 * la - ((element >> 1) & 1) > mask_limit ||
+              key >= kv_len - kv_lo - physical_page * PAGE - tile * 16) {
             page_scores[tile][element] = -INFINITY;
+          }
+        }
       }
     }
 
     u32 future_first_key[4];
     u32 future_second_key[4];
-    load_k_ldmatrix(future_first_key, key_block);
-    load_k_ldmatrix(future_second_key, key_block + 128);
+    load_prefill_key<DIRECT_K>(future_first_key, key_block, 0, 0);
+    load_prefill_key<DIRECT_K>(future_second_key, key_block, 0, 1);
     u32 first_probability[4];
     {
       const int group = 1;
@@ -693,7 +784,6 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
 #pragma unroll
             for (int substep = 0; substep < 2; ++substep) {
               const int step = 2 * (2 * tile_half + row_half) + substep;
-              const int base_offset = 4096 * (step >> 2) + 32 * (step & 3);
               u32 first_key[4];
               u32 second_key[4];
               if (step == 0) {
@@ -703,8 +793,8 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
                   second_key[word] = future_second_key[word];
                 }
               } else {
-                load_k_ldmatrix(first_key, key_block + base_offset / 16);
-                load_k_ldmatrix(second_key, key_block + base_offset / 16 + 128);
+                load_prefill_key<DIRECT_K>(first_key, key_block, step, 0);
+                load_prefill_key<DIRECT_K>(second_key, key_block, step, 1);
               }
               MMA_E4M3(page_scores[0], qf[step], first_key);
               MMA_E4M3(page_scores[1], qf[step], second_key);
@@ -719,10 +809,14 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
       for (int tile = 0; tile < 2; ++tile) {
         const int mask_limit = page_mask_limit - tile * 16;
 #pragma unroll
-        for (int element = 0; element < 8; ++element)
-          if (2 * (element >> 2) + (element & 1) - ((element >> 1) & 1) > mask_limit ||
-              4 * la + 2 * (element >> 2) + (element & 1) >= kv_len - kv_lo - physical_page * PAGE - tile * 16)
+        for (int element = 0; element < 8; ++element) {
+          const int logical = 4 * la + 2 * (element >> 2) + (element & 1);
+          const int key = DIRECT_K ? direct_key_token(logical) : logical;
+          if (key - 4 * la - ((element >> 1) & 1) > mask_limit ||
+              key >= kv_len - kv_lo - physical_page * PAGE - tile * 16) {
             page_scores[tile][element] = -INFINITY;
+          }
+        }
       }
     }
     float future_scale[2] = {1.f, 1.f};
@@ -841,12 +935,12 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
     for (int pr = 0; pr < 2; ++pr) inv[pr] = (ls[pr] > 0.f) ? (1.f / ls[pr]) : 0.f;
     unsigned char* row0 =
         reinterpret_cast<unsigned char*>(o_part) +
-        ((size_t)sl * n_tok * NHEADS + (size_t)(q_start + q0) * NHEADS + head) * PRECB;
+        ((size_t)sl * n_tok * QUERY_HEADS + (size_t)(q_start + q0) * QUERY_HEADS + head) * PRECB;
 #pragma unroll
     for (int pr = 0; pr < 2; ++pr) {
       const int rr = wq * MW + 2 * lq + pr;
       if (q0 + rr >= q_len) continue;
-      unsigned char* row = row0 + (size_t)rr * NHEADS * PRECB;
+      unsigned char* row = row0 + (size_t)rr * QUERY_HEADS * PRECB;
       const bool nul = !(ls[pr] > 0.f);
       const float sc = inv[pr];
 #pragma unroll
@@ -866,12 +960,12 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
     // O_s is UNNORMALISED on purpose -- the combine divides by the merged l. A row with l_s == 0 saw
     // no key in this slice; publishing m_s = -inf lets the combine's guarded weight drop it outright.
     float* row0 = o_part +
-                  ((size_t)sl * n_tok * NHEADS + (size_t)(q_start + q0) * NHEADS + head) * PREC;
+                  ((size_t)sl * n_tok * QUERY_HEADS + (size_t)(q_start + q0) * QUERY_HEADS + head) * PREC;
 #pragma unroll
     for (int pr = 0; pr < 2; ++pr) {
       const int rr = wq * MW + 2 * lq + pr;
       if (q0 + rr >= q_len) continue;
-      float* row = row0 + (size_t)rr * NHEADS * PREC;
+      float* row = row0 + (size_t)rr * QUERY_HEADS * PREC;
       const bool nul = !(ls[pr] > 0.f);
 #pragma unroll
       for (int dt = 0; dt <= NDT; ++dt) {
@@ -890,12 +984,12 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
     float inv[2];
 #pragma unroll
     for (int pr = 0; pr < 2; ++pr) inv[pr] = (ls[pr] > 0.f) ? (1.f / ls[pr]) : 0.f;
-    __nv_bfloat16* obase = out + (size_t)q_start * NHEADS * HEAD_DIM + head * HEAD_DIM;
+    __nv_bfloat16* obase = out + (size_t)q_start * QUERY_HEADS * HEAD_DIM + head * HEAD_DIM;
 #pragma unroll
     for (int pr = 0; pr < 2; ++pr) {
       const int rr = wq * MW + 2 * lq + pr;
       if (q0 + rr >= q_len) continue;
-      __nv_bfloat16* row = obase + (size_t)(q0 + rr) * NHEADS * HEAD_DIM;
+      __nv_bfloat16* row = obase + (size_t)(q0 + rr) * QUERY_HEADS * HEAD_DIM;
       const float sc = inv[pr];
 #pragma unroll
       for (int dt = 0; dt < NDT; ++dt) {
@@ -933,13 +1027,9 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
 #define TPR (HEAD_DIM / NDPT)   // threads per row: 64 / 32 / 16
 #define CROWS (256 / TPR)       // rows per CTA:    4 / 8 / 16
 template <int SplitCount>
-__global__ __launch_bounds__(256) void atrex_ppu_comb(const float* __restrict__ o_part,
-                                             __nv_bfloat16* __restrict__ out, int nrow,
-                                             int nsplit) {
+__device__ __forceinline__ void combine_prefill_row(const float* __restrict__ o_part,
+    __nv_bfloat16* __restrict__ out, int nrow, int nsplit, int row, int tid) {
   const int split_count = SplitCount > 0 ? SplitCount : nsplit;
-  const int tid = threadIdx.x;
-  const int row = blockIdx.x * CROWS + tid / TPR;
-  if (row >= nrow) return;
   const int d0 = (tid % TPR) * NDPT;
   float acc[NDPT];
 #pragma unroll
@@ -986,7 +1076,8 @@ __global__ __launch_bounds__(256) void atrex_ppu_comb(const float* __restrict__ 
   for (int s = 0; s < split_count; ++s) {
     const float* r = rec + s * sstride;
     const float ms = r[HEAD_DIM];
-    const float w = (ms == -INFINITY) ? 0.f : ex2(ms - m);
+    if (ms == -INFINITY) continue;
+    const float w = ex2(ms - m);
     l = fmaf(r[HEAD_DIM + 1], w, l);
 #pragma unroll
     for (int u = 0; u < NDPT / 4; ++u) {
@@ -1013,6 +1104,88 @@ __global__ __launch_bounds__(256) void atrex_ppu_comb(const float* __restrict__ 
     *reinterpret_cast<uint4*>(dst + 8 * i) =
         make_uint4(ow[4 * i], ow[4 * i + 1], ow[4 * i + 2], ow[4 * i + 3]);
 #endif
+}
+
+template <int SplitCount>
+__global__ __launch_bounds__(256) void atrex_ppu_comb(const float* __restrict__ o_part,
+    __nv_bfloat16* __restrict__ out, int nrow, int nsplit,
+    const int* __restrict__ cu_q, int requests, int heads) {
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x * CROWS + tid / TPR;
+  if (row >= nrow) return;
+  // Graph replay can leave rows outside the live query range unwritten.
+  if (row < cu_q[0] * heads || row >= cu_q[requests] * heads) {
+    auto* dst = reinterpret_cast<uint2*>(
+        out + (size_t)row * HEAD_DIM + (tid % TPR) * NDPT);
+#pragma unroll
+    for (int i = 0; i < NDPT / 4; ++i) dst[i] = make_uint2(0, 0);
+    return;
+  }
+  combine_prefill_row<SplitCount>(o_part, out, nrow, nsplit, row, tid);
+}
+
+__global__ __launch_bounds__(256) void atrex_ppu_comb_accum(
+    const float* __restrict__ o_part, float* __restrict__ acc_part,
+    int nrow, int wave_splits, bool first_wave,
+    const int* __restrict__ cu_q, int requests, int heads) {
+  static_assert(CF == 0, "atrex_ppu_comb_accum requires CF == 0 (FP32 partial records)");
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x * CROWS + tid / TPR;
+  if (row >= nrow) return;
+  const int lane_in_row = tid % TPR;
+  const int d0 = lane_in_row * NDPT;
+  float* dst = acc_part + (size_t)row * PREC;
+  if (row < cu_q[0] * heads || row >= cu_q[requests] * heads) {
+    return;
+  }
+  const float* rec = o_part + (size_t)row * PREC;
+  const size_t sstride = (size_t)nrow * PREC;
+  float m = first_wave ? -INFINITY : dst[HEAD_DIM];
+  for (int s = 0; s < wave_splits; ++s) {
+    m = fmaxf(m, rec[s * sstride + HEAD_DIM]);
+  }
+  float acc[NDPT];
+  float l = 0.f;
+  if (!first_wave) {
+    const float m_prev = dst[HEAD_DIM];
+    const float w_prev = (m_prev == -INFINITY) ? 0.f : ex2(m_prev - m);
+    l = dst[HEAD_DIM + 1] * w_prev;
+#pragma unroll
+    for (int u = 0; u < NDPT / 4; ++u) {
+      const float4 prev = *reinterpret_cast<const float4*>(dst + d0 + 4 * u);
+      acc[4 * u + 0] = prev.x * w_prev;
+      acc[4 * u + 1] = prev.y * w_prev;
+      acc[4 * u + 2] = prev.z * w_prev;
+      acc[4 * u + 3] = prev.w * w_prev;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < NDPT; ++i) acc[i] = 0.f;
+  }
+  for (int s = 0; s < wave_splits; ++s) {
+    const float* r = rec + s * sstride;
+    const float ms = r[HEAD_DIM];
+    if (ms == -INFINITY) continue;
+    const float w = ex2(ms - m);
+    l = fmaf(r[HEAD_DIM + 1], w, l);
+#pragma unroll
+    for (int u = 0; u < NDPT / 4; ++u) {
+      const float4 o = *reinterpret_cast<const float4*>(r + d0 + 4 * u);
+      acc[4 * u + 0] = fmaf(o.x, w, acc[4 * u + 0]);
+      acc[4 * u + 1] = fmaf(o.y, w, acc[4 * u + 1]);
+      acc[4 * u + 2] = fmaf(o.z, w, acc[4 * u + 2]);
+      acc[4 * u + 3] = fmaf(o.w, w, acc[4 * u + 3]);
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < NDPT / 4; ++u) {
+    *reinterpret_cast<float4*>(dst + d0 + 4 * u) =
+        make_float4(acc[4 * u + 0], acc[4 * u + 1], acc[4 * u + 2], acc[4 * u + 3]);
+  }
+  if (lane_in_row == 0) {
+    dst[HEAD_DIM] = (l > 0.f) ? m : -INFINITY;
+    dst[HEAD_DIM + 1] = l;
+  }
 }
 
 // ==================================================================================== KERNEL 4
@@ -1166,7 +1339,9 @@ void prep_kv(torch::Tensor key_cache, torch::Tensor value_cache, torch::Tensor b
   const int bt_stride = (int)block_table.stride(0);
   auto stream = at::cuda::getCurrentCUDAStream();
   const int kv_heads = (int)key_cache.size(2);
-  dim3 grid(312, n_req * kv_heads);
+  const int subpages = (int)(key_cache.size(1) / PAGE);
+  const int prep_blocks = 8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  dim3 grid(prep_blocks, n_req * kv_heads);
   auto kernel = kv_heads == 1 ? atrex_ppu_prep_raw<false> : atrex_ppu_prep_raw<true>;
   kernel<<<grid, NTHREADS, 0, stream>>>(
       reinterpret_cast<const unsigned char*>(key_cache.data_ptr()),
@@ -1174,24 +1349,28 @@ void prep_kv(torch::Tensor key_cache, torch::Tensor value_cache, torch::Tensor b
       block_table.data_ptr<int>(), seq_lens.data_ptr<int>(),
       reinterpret_cast<unsigned char*>(k_fp8.data_ptr()),
       reinterpret_cast<unsigned char*>(v_fp8.data_ptr()), kscale.data_ptr<float>(),
-      vamax.data_ptr<float>(), bt_stride, (int)max_pages, kv_heads);
+      vamax.data_ptr<float>(), bt_stride, (int)max_pages, kv_heads,
+      key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+      value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
+      subpages);
 }
 
 // nsplit <= 1 launches atrex_ppu_attn<0>: 2D grid, no partial buffers touched, bf16 written straight from the
 // accumulator, and NO combine launch at all.
-template <bool GROUPED>
+template <bool GROUPED, int QUERY_HEADS = NHEADS, int KV_HEADS = 1, bool LINEAR_AIU = false>
 void launch_attn(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tensor kscale,
           torch::Tensor vamax, torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
-          torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit) {
+          torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit,
+          int64_t split_offset = 0, int64_t grid_splits = 0) {
   const int n_req = (int)cu_q.size(0) - 1;
   const int n_tok = (int)out.size(0);
-  const int launch_nblk = n_req == 1 ? (n_tok + MQ - 1) / MQ : (int)nblk;
+  const int launch_nblk = nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ;
   const int smem = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
   static bool once = false;
   if (!once) {
-    cudaFuncSetAttribute(atrex_ppu_attn<0, GROUPED>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaFuncSetAttribute(atrex_ppu_attn<1, GROUPED>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaFuncSetAttribute(atrex_ppu_attn<1, GROUPED, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(atrex_ppu_attn<0, GROUPED, 4, QUERY_HEADS, KV_HEADS, LINEAR_AIU>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(atrex_ppu_attn<1, GROUPED, 4, QUERY_HEADS, KV_HEADS, LINEAR_AIU>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(atrex_ppu_attn<1, GROUPED, 2, QUERY_HEADS, KV_HEADS, LINEAR_AIU>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     once = true;
   }
   const auto qp = reinterpret_cast<const unsigned char*>(q.data_ptr());
@@ -1199,102 +1378,231 @@ void launch_attn(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torc
   const auto vp = reinterpret_cast<const unsigned char*>(v_fp8.data_ptr());
   const auto op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   auto stream = at::cuda::getCurrentCUDAStream();
+  RawPrefillCache raw{};
   if (nsplit <= 1) {
-    dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * (NHEADS / 4)) : dim3((unsigned)launch_nblk, NHEADS / 4);
-    atrex_ppu_attn<0, GROUPED><<<grid, NTHREADS, smem, stream>>>(
+    dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * (QUERY_HEADS / 4)) : dim3((unsigned)launch_nblk, QUERY_HEADS / 4);
+    atrex_ppu_attn<0, GROUPED, 4, QUERY_HEADS, KV_HEADS, LINEAR_AIU><<<grid, NTHREADS, smem, stream>>>(
         qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
-        seq_lens.data_ptr<int>(), op, nullptr, n_req, (int)max_pages, n_tok, 1);
+        seq_lens.data_ptr<int>(), op, nullptr, n_req, (int)max_pages, n_tok, 1, raw, 0);
   } else {
-    dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * (NHEADS / 4), 1, (unsigned)nsplit) : dim3((unsigned)launch_nblk, NHEADS / 4, (unsigned)nsplit);
-    if (nsplit == 2)
-      atrex_ppu_attn<1, GROUPED, 2><<<grid, NTHREADS, smem, stream>>>(
+    const int gz = grid_splits > 0 ? (int)grid_splits : (int)nsplit;
+    dim3 grid = GROUPED ? dim3((unsigned)launch_nblk * (QUERY_HEADS / 4), 1, (unsigned)gz)
+                        : dim3((unsigned)launch_nblk, QUERY_HEADS / 4, (unsigned)gz);
+    if (nsplit == 2 && split_offset == 0 && gz == 2)
+      atrex_ppu_attn<1, GROUPED, 2, QUERY_HEADS, KV_HEADS, LINEAR_AIU><<<grid, NTHREADS, smem, stream>>>(
           qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
           seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
-          (int)nsplit);
+          (int)nsplit, raw, (int)split_offset);
     else
-      atrex_ppu_attn<1, GROUPED><<<grid, NTHREADS, smem, stream>>>(
+      atrex_ppu_attn<1, GROUPED, 4, QUERY_HEADS, KV_HEADS, LINEAR_AIU><<<grid, NTHREADS, smem, stream>>>(
           qp, kp, vp, kscale.data_ptr<float>(), vamax.data_ptr<float>(), cu_q.data_ptr<int>(),
           seq_lens.data_ptr<int>(), op, o_part.data_ptr<float>(), n_req, (int)max_pages, n_tok,
-          (int)nsplit);
+          (int)nsplit, raw, (int)split_offset);
   }
 }
 
-void combine(torch::Tensor o_part, torch::Tensor out, int64_t nsplit) {
-  const int nrow = (int)(out.size(0) * out.size(1));  // n_tok * NHEADS
+void combine(torch::Tensor o_part, torch::Tensor out, int64_t nsplit, torch::Tensor cu_q) {
+  const int heads = (int)out.size(1);
+  const int nrow = (int)out.size(0) * heads;
+  const int requests = (int)cu_q.size(0) - 1;
   dim3 grid((unsigned)((nrow + CROWS - 1) / CROWS));
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto partial = o_part.data_ptr<float>();
+  const auto output = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  const auto offsets = cu_q.data_ptr<int>();
   switch (nsplit) {
+    case 1:
+      atrex_ppu_comb<1><<<grid, 256, 0, stream>>>(partial, output, nrow, 1, offsets, requests, heads);
+      break;
     case 2:
-      atrex_ppu_comb<2><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<2><<<grid, 256, 0, stream>>>(partial, output, nrow, 2, offsets, requests, heads);
       break;
     case 3:
-      atrex_ppu_comb<3><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<3><<<grid, 256, 0, stream>>>(partial, output, nrow, 3, offsets, requests, heads);
       break;
     case 4:
-      atrex_ppu_comb<4><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<4><<<grid, 256, 0, stream>>>(partial, output, nrow, 4, offsets, requests, heads);
       break;
     case 5:
-      atrex_ppu_comb<5><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<5><<<grid, 256, 0, stream>>>(partial, output, nrow, 5, offsets, requests, heads);
       break;
     case 6:
-      atrex_ppu_comb<6><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<6><<<grid, 256, 0, stream>>>(partial, output, nrow, 6, offsets, requests, heads);
       break;
     case 7:
-      atrex_ppu_comb<7><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<7><<<grid, 256, 0, stream>>>(partial, output, nrow, 7, offsets, requests, heads);
       break;
     case 8:
-      atrex_ppu_comb<8><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<8><<<grid, 256, 0, stream>>>(partial, output, nrow, 8, offsets, requests, heads);
       break;
     default:
-      atrex_ppu_comb<0><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(o_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), nrow, (int)nsplit);
+      atrex_ppu_comb<0><<<grid, 256, 0, stream>>>(partial, output, nrow, (int)nsplit, offsets, requests, heads);
   }
 }
 
-
-const std::vector<int64_t>& launch_resources() {
-  static const std::vector<int64_t> resources = []() {
-    int device = 0;
-    cudaDeviceProp properties;
-    cudaFuncAttributes attributes;
-    int active_blocks = 0;
-    const int shared_bytes = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
-    TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
-    TORCH_CHECK(cudaGetDeviceProperties(&properties, device) == cudaSuccess, "device properties failed");
-    TORCH_CHECK(cudaFuncSetAttribute(atrex_ppu_attn<1, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) == cudaSuccess, "dynamic shared configuration failed");
-    TORCH_CHECK(cudaFuncGetAttributes(&attributes, atrex_ppu_attn<1, true, 2>) == cudaSuccess, "kernel attributes failed");
-    TORCH_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, atrex_ppu_attn<1, true, 2>, NTHREADS, shared_bytes) == cudaSuccess, "occupancy query failed");
-    return std::vector<int64_t>{active_blocks, properties.multiProcessorCount, attributes.numRegs, static_cast<int64_t>(attributes.localSizeBytes), shared_bytes};
-  }();
-  return resources;
-}
-
-std::vector<int64_t> launch_plan(int64_t query_length, int64_t kv_length) {
-  const auto& resources = launch_resources();
-  std::vector<int64_t> result{1};
-  result.insert(result.end(), resources.begin(), resources.end());
-  return result;
+void combine_accum(torch::Tensor o_part, torch::Tensor acc_part, int64_t wave_splits,
+                   bool first_wave, torch::Tensor cu_q, int64_t n_tok, int64_t heads) {
+  const int nrow = (int)(n_tok * heads);
+  const int requests = (int)cu_q.size(0) - 1;
+  dim3 grid((unsigned)((nrow + CROWS - 1) / CROWS));
+  atrex_ppu_comb_accum<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      o_part.data_ptr<float>(), acc_part.data_ptr<float>(), nrow, (int)wave_splits,
+      first_wave, cu_q.data_ptr<int>(), requests, (int)heads);
 }
 
 void launch_attn_general(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tensor kscale,
           torch::Tensor vamax, torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
           torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit,
-          int64_t kv_heads, torch::Tensor descales, double softmax_scale);
+          int64_t kv_heads, torch::Tensor descales, double softmax_scale,
+          int64_t split_offset = 0, int64_t grid_splits = 0);
 
 void attn(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor v_fp8, torch::Tensor kscale,
           torch::Tensor vamax, torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
           torch::Tensor o_part, int64_t max_pages, int64_t nblk, int64_t nsplit,
-          int64_t kv_heads, torch::Tensor descales, double softmax_scale) {
-  if (q.size(1) == NHEADS && kv_heads == 1 && descales.numel() == 0 && softmax_scale == 0.0625) {
-    launch_attn<true>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out, o_part,
-        max_pages, nblk, nsplit);
+          int64_t kv_heads, torch::Tensor descales, double softmax_scale,
+          int64_t split_offset = 0, int64_t grid_splits = 0) {
+  const bool unit_scale = descales.numel() == 0 && softmax_scale == 0.0625;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(k_fp8.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(v_fp8.data_ptr())) & 127) == 0;
+  if (unit_scale && q.size(1) == NHEADS && kv_heads == 1) {
+    if (aligned)
+      launch_attn<true, NHEADS, 1, true>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out,
+          o_part, max_pages, nblk, nsplit, split_offset, grid_splits);
+    else
+      launch_attn<true>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out, o_part,
+          max_pages, nblk, nsplit, split_offset, grid_splits);
+    return;
+  }
+  if (unit_scale && aligned && q.size(1) == 32 && kv_heads == 2) {
+    launch_attn<true, 32, 2, true>(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out,
+        o_part, max_pages, nblk, nsplit, split_offset, grid_splits);
+    return;
+  }
+  launch_attn_general(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out, o_part,
+      max_pages, nblk, nsplit, kv_heads, descales, softmax_scale, split_offset, grid_splits);
+}
+
+void prep_v_direct_k(torch::Tensor value_cache, torch::Tensor block_table,
+                     torch::Tensor seq_lens, torch::Tensor v_fp8, int64_t max_pages) {
+  const int kv_heads = (int)value_cache.size(2);
+  const int subpages = (int)(value_cache.size(1) / PAGE);
+  const int prep_blocks = 8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const dim3 grid(prep_blocks, block_table.size(0) * kv_heads);
+  const auto kernel = kv_heads == 1 ? atrex_ppu_prep_raw<false, true> : atrex_ppu_prep_raw<true, true>;
+  kernel<<<grid, NTHREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
+      nullptr, reinterpret_cast<const unsigned char*>(value_cache.data_ptr()),
+      block_table.data_ptr<int>(), seq_lens.data_ptr<int>(), nullptr,
+      reinterpret_cast<unsigned char*>(v_fp8.data_ptr()), nullptr, nullptr,
+      (int)block_table.stride(0), (int)max_pages, kv_heads,
+      0, 0, 0,
+      value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
+      subpages);
+}
+
+torch::Tensor build_lpt_request_order(torch::Tensor cu_q, torch::Tensor seq_lens, int64_t max_pages);
+
+template <int QUERY_HEADS, int KV_HEADS, bool SPLIT>
+void launch_prefill_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8,
+                            torch::Tensor table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                            torch::Tensor out, torch::Tensor partial, int64_t max_pages, int64_t nblk,
+                            int64_t nsplit, int64_t split_offset = 0, int64_t grid_splits = 0) {
+  constexpr auto kernel = atrex_ppu_attn<SPLIT, true, 4, QUERY_HEADS, KV_HEADS, true, true>;
+  constexpr int smem = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
+  const int n_req = (int)cu_q.size(0) - 1;
+  const int n_tok = (int)out.size(0);
+  const int launch_nblk = nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ;
+  const int gz = SPLIT ? (grid_splits > 0 ? (int)grid_splits : (int)nsplit) : 1;
+  const dim3 grid(launch_nblk * (QUERY_HEADS / 4), 1, gz);
+  static const bool configured = [] {
+    TORCH_CHECK(cudaFuncSetAttribute(atrex_ppu_attn<SPLIT, true, 4, QUERY_HEADS, KV_HEADS, true, true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     NBUF * (KPAGE_BYTES + VPAGE_BYTES)) == cudaSuccess,
+                "direct-K attention dynamic shared configuration failed");
+    return true;
+  }();
+  (void)configured;
+  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, max_pages);
+  const RawPrefillCache raw{
+      table.data_ptr<int>(),
+      raw_k.stride(0), raw_k.stride(1), raw_k.stride(2),
+      0, 0, 0,
+      static_cast<int>(table.stride(0)),
+      static_cast<unsigned int>(raw_k.size(0)),
+      static_cast<int>(raw_k.size(1) / PAGE),
+      order.defined() ? order.data_ptr<int>() : nullptr,
+  };
+  kernel<<<grid, NTHREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const unsigned char*>(q.data_ptr()),
+      reinterpret_cast<const unsigned char*>(raw_k.data_ptr()),
+      reinterpret_cast<const unsigned char*>(v_fp8.data_ptr()),
+      nullptr, nullptr, cu_q.data_ptr<int>(), seq_lens.data_ptr<int>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+      SPLIT ? partial.data_ptr<float>() : nullptr,
+      n_req, (int)max_pages, n_tok, (int)nsplit, raw, (int)split_offset);
+}
+
+void attn_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8, torch::Tensor table,
+                   torch::Tensor cu_q, torch::Tensor seq_lens, torch::Tensor out,
+                   torch::Tensor partial, int64_t max_pages, int64_t nblk, int64_t nsplit,
+                   int64_t split_offset = 0, int64_t grid_splits = 0) {
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(raw_k.data_ptr()) |
+                static_cast<uintptr_t>(raw_k.stride(0)) |
+                static_cast<uintptr_t>(raw_k.stride(1)) |
+                static_cast<uintptr_t>(raw_k.stride(2))) & 127) == 0,
+              "direct-K requires 128-byte-aligned key pages and strides");
+  if (q.size(1) == 8 && raw_k.size(2) == 1) {
+    if (nsplit > 1)
+      launch_prefill_direct_k<8, 1, true>(q, raw_k, v_fp8, table, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, split_offset, grid_splits);
+    else
+      launch_prefill_direct_k<8, 1, false>(q, raw_k, v_fp8, table, cu_q, seq_lens, out, partial, max_pages, nblk, 1);
   } else {
-    launch_attn_general(q, k_fp8, v_fp8, kscale, vamax, cu_q, seq_lens, out, o_part,
-        max_pages, nblk, nsplit, kv_heads, descales, softmax_scale);
+    TORCH_CHECK(q.size(1) == 32 && raw_k.size(2) == 2, "unsupported direct-K shape");
+    if (nsplit > 1)
+      launch_prefill_direct_k<32, 2, true>(q, raw_k, v_fp8, table, cu_q, seq_lens, out, partial, max_pages, nblk, nsplit, split_offset, grid_splits);
+    else
+      launch_prefill_direct_k<32, 2, false>(q, raw_k, v_fp8, table, cu_q, seq_lens, out, partial, max_pages, nblk, 1);
   }
 }
 
+void attn_general_direct_k(torch::Tensor q, torch::Tensor raw_k, torch::Tensor v_fp8,
+                           torch::Tensor table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                           torch::Tensor out, torch::Tensor partial, int64_t max_pages,
+                           int64_t nblk, int64_t nsplit, int64_t kv_heads,
+                           torch::Tensor descales, double softmax_scale,
+                           int64_t split_offset = 0, int64_t grid_splits = 0);
+
+void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                    torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
+                    torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
+                    int64_t kv_heads, torch::Tensor descales, double softmax_scale,
+                    int64_t split_offset = 0, int64_t grid_splits = 0);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("launch_plan", &launch_plan);
   m.def("prep_kv", &prep_kv);
-  m.def("attn", &attn);
+  m.def("prep_v_direct_k", &prep_v_direct_k);
+  m.def("attn_direct_k", &attn_direct_k,
+        py::arg("q"), py::arg("raw_k"), py::arg("v_fp8"), py::arg("table"),
+        py::arg("cu_q"), py::arg("seq_lens"), py::arg("out"), py::arg("partial"),
+        py::arg("max_pages"), py::arg("nblk"), py::arg("nsplit"),
+        py::arg("split_offset") = 0, py::arg("grid_splits") = 0);
+  m.def("attn_general_direct_k", &attn_general_direct_k,
+        py::arg("q"), py::arg("raw_k"), py::arg("v_fp8"), py::arg("table"),
+        py::arg("cu_q"), py::arg("seq_lens"), py::arg("out"), py::arg("partial"),
+        py::arg("max_pages"), py::arg("nblk"), py::arg("nsplit"), py::arg("kv_heads"),
+        py::arg("descales"), py::arg("softmax_scale"),
+        py::arg("split_offset") = 0, py::arg("grid_splits") = 0);
+  m.def("attn_direct_kv", &attn_direct_kv,
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("block_table"),
+        py::arg("cu_q"), py::arg("seq_lens"), py::arg("out"), py::arg("partial"),
+        py::arg("nblk"), py::arg("nsplit"), py::arg("kv_heads"), py::arg("descales"),
+        py::arg("softmax_scale"),
+        py::arg("split_offset") = 0, py::arg("grid_splits") = 0);
+  m.def("attn", &attn,
+        py::arg("q"), py::arg("k_fp8"), py::arg("v_fp8"), py::arg("kscale"),
+        py::arg("vamax"), py::arg("cu_q"), py::arg("seq_lens"), py::arg("out"),
+        py::arg("partial"), py::arg("max_pages"), py::arg("nblk"), py::arg("nsplit"),
+        py::arg("kv_heads"), py::arg("descales"), py::arg("softmax_scale"),
+        py::arg("split_offset") = 0, py::arg("grid_splits") = 0);
   m.def("combine", &combine);
+  m.def("combine_accum", &combine_accum);
 }

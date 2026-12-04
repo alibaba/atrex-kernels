@@ -70,25 +70,28 @@ previous ATREX revision is the rollback path. The NVIDIA package requires
 `flash-attn-4==4.0.0b19`; target environments should not install the classic
 `flash-attn` distribution alongside it because both provide `flash_attn`.
 
-ZW-M890P prefill supports contiguous D256 FP8 Q, paged K/V with page sizes
-divisible by 64, and positive even GQA ratios (including heads 6/1, 8/1, 24/2 and 32/2).
-It consumes optional FP32 `[batch,num_kv_heads]` descales on every call/replay.
-The original 8/1, implicit-unit-scale kernel signature, body, and launcher are
-retained from main (`43798a6f`). Other heads/scales use the independent
-`atrex_ppu_attn_general` kernel in a separate CUDA translation unit. Both share
-the same local layout/instruction helpers; this adds no third-party dependency.
-The 6/1-head prefill specialization packs query/head rows into full MMA tiles,
-including when device descales are supplied.
-Prefill uses `prep_kv`:
-each call allocates packed K and V buffers of
-`requests * num_kv_heads * ceil(max_seqlen_k / 64) * 16384` bytes each, plus small scale and
-optional Split-KV partial buffers. For 64 requests at 16K KV length, packed
-K/V total 512 MiB for one KV head. Account for this invocation-local scratch when sizing the
-serving KV cache; it is not a persistent per-layer cache.
+ZW-M890P prefill supports contiguous D256 FP8 E4M3 Q, FP8 E4M3
+paged K/V with page sizes divisible by 64, and positive integer GQA ratios
+(`num_q_heads % num_kv_heads == 0`, including MHA 1:1 and odd/even GQA).
+It consumes optional FP32 `[batch,num_kv_heads]` descales on every call and
+replay. Q, K/V, and a caller-provided BF16 output require 8-, 16-, and 16-byte
+alignment, respectively.
+
+When paged K/V pointers are 128-byte aligned, prefill stages K directly from
+the page table across all supported head layouts, page sizes, and descale modes:
+low-reuse high-concurrency batches (and single requests exceeding the V-packing
+budget) read both K and V directly with zero preparation scratch, while
+higher-reuse batches transpose only V within a reusable 2 GiB invocation-local
+budget (`ATREX_PPU_PREFILL_WORKSPACE_BYTES`) via zero-copy request slicing and
+device-side longest-processing-time (LPT) request ordering. Paged K/V buffers
+that are 16-byte aligned but not 128-byte aligned retain the `prep_kv` fallback.
+Serving KV capacity, output, and Split-KV partials are separate allocations.
 
 ZW-M890P direct-paged decode uses the same API with FA3, FP8 E4M3 inputs,
-BF16 output, causal full-window attention, head dimension 256, GQA 6/8/12/16,
-page sizes 64/128/256, and maximum query lengths 1 through 5. FP32 descales have
+BF16 output, causal full-window attention, head dimension 256, integer GQA ratios
+1 through 16, power-of-two page sizes >= 64, and maximum query lengths 1 through 5
+(with short-Q calls outside those GQA or page-size bounds falling back to native
+prefill when its contract matches). FP32 descales have
 shape `[batch,num_kv_heads]` (omitted means one); LSE is not supported.
 All decode paths accept `num_splits=0..32`, without a minimum KV length for
 automatic splitting. Ineligible short-Q calls use the native
@@ -96,10 +99,9 @@ prefill path only when its contract also matches; otherwise they fail explicitly
 Decode reads `block_table` directly with invocation-local scratch, without KV
 packing or persistent input caches. HGCC lazily compiles `native_decode.cu`
 using PPU SDK headers, without PPU CuTe/ACTLASS. Prewarm each required path
-before CUDA Graph capture. All KV lengths use the same three decode variants:
-Q1 uses `q1`; Q4 with GQA16 uses `q4_wide`; all other supported short-Q calls
-use `q4`. Variant selection does not depend on KV length, page-table capacity,
-batch size, or `num_splits`.
+before CUDA Graph capture. The captured launch policy and workspace use the
+capture-time inputs. Kernels read the live sequence lengths and page table
+on replay, within the captured capacity.
 Target tests cover standalone FP32 correctness,
 dispatch and fail-fast behavior, graph replay, scratch reuse, KV tail
 sanitization, and real kernel events.
