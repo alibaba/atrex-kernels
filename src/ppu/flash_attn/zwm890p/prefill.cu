@@ -470,7 +470,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void atrex_ppu_attn(
   const int sl = SPLIT ? (int)blockIdx.z : 0;
   int p_lo = 0, p_hi = last_page;
   if (SPLIT) {
-    const int pps = (n_pages + nsplit - 1) / nsplit;
+    const int pps = max(min(n_pages, 16), (n_pages + nsplit - 1) / nsplit);
     p_lo = (split_offset + sl) * pps;
     p_hi = min(p_lo + pps - 1, last_page);
   }
@@ -1076,7 +1076,8 @@ __device__ __forceinline__ void combine_prefill_row(const float* __restrict__ o_
   for (int s = 0; s < split_count; ++s) {
     const float* r = rec + s * sstride;
     const float ms = r[HEAD_DIM];
-    const float w = (ms == -INFINITY) ? 0.f : ex2(ms - m);
+    if (ms == -INFINITY) continue;
+    const float w = ex2(ms - m);
     l = fmaf(r[HEAD_DIM + 1], w, l);
 #pragma unroll
     for (int u = 0; u < NDPT / 4; ++u) {
@@ -1127,6 +1128,7 @@ __global__ __launch_bounds__(256) void atrex_ppu_comb_accum(
     const float* __restrict__ o_part, float* __restrict__ acc_part,
     int nrow, int wave_splits, bool first_wave,
     const int* __restrict__ cu_q, int requests, int heads) {
+  static_assert(CF == 0, "atrex_ppu_comb_accum requires CF == 0 (FP32 partial records)");
   const int tid = threadIdx.x;
   const int row = blockIdx.x * CROWS + tid / TPR;
   if (row >= nrow) return;
@@ -1163,7 +1165,8 @@ __global__ __launch_bounds__(256) void atrex_ppu_comb_accum(
   for (int s = 0; s < wave_splits; ++s) {
     const float* r = rec + s * sstride;
     const float ms = r[HEAD_DIM];
-    const float w = (ms == -INFINITY) ? 0.f : ex2(ms - m);
+    if (ms == -INFINITY) continue;
+    const float w = ex2(ms - m);
     l = fmaf(r[HEAD_DIM + 1], w, l);
 #pragma unroll
     for (int u = 0; u < NDPT / 4; ++u) {
@@ -1572,7 +1575,7 @@ void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                     torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                     torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
                     int64_t kv_heads, torch::Tensor descales, double softmax_scale,
-                    bool compact = false, int64_t split_offset = 0, int64_t grid_splits = 0);
+                    int64_t split_offset = 0, int64_t grid_splits = 0);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prep_kv", &prep_kv);
@@ -1592,7 +1595,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("block_table"),
         py::arg("cu_q"), py::arg("seq_lens"), py::arg("out"), py::arg("partial"),
         py::arg("nblk"), py::arg("nsplit"), py::arg("kv_heads"), py::arg("descales"),
-        py::arg("softmax_scale"), py::arg("compact") = false,
+        py::arg("softmax_scale"),
         py::arg("split_offset") = 0, py::arg("grid_splits") = 0);
   m.def("attn", &attn,
         py::arg("q"), py::arg("k_fp8"), py::arg("v_fp8"), py::arg("kscale"),

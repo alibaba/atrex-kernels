@@ -1236,7 +1236,7 @@ def test_prefill_graph_leaves_query_padding_zero(batch, query, heads, bounded, p
     torch.testing.assert_close(out[1:-1].float(), expected[1:-1], atol=.03, rtol=.05)
 
 
-def test_air_short_prefill_paged_uneven_prefix_and_value_tail():
+def test_air_short_prefill_paged_uneven_prefix_and_value_tail(monkeypatch):
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
 
     case = build_case(64, [88] * 8, [16472, 16393, 8193, 245, 128, 111, 88, 4209], hq=6, hkv=1)
@@ -1249,6 +1249,10 @@ def test_air_short_prefill_paged_uneven_prefix_and_value_tail():
     case["k_descale"].fill_(1.25)
     case["v_descale"].fill_(.5)
     _check(case, graph=True)
+    assert prefill_runtime._default_splits(
+        8 * 512, 8, 512, 64 * 1024 + 512, query_heads=6, kv_heads=1, page_size=64
+    ) >= 1
+    monkeypatch.setattr(prefill_runtime, "_MAX_CHAIN_PAGES", 64)
     assert prefill_runtime._default_splits(
         8 * 512, 8, 512, 64 * 1024 + 512, query_heads=6, kv_heads=1, page_size=64
     ) >= 17

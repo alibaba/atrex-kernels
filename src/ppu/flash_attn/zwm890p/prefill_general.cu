@@ -54,11 +54,9 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   constexpr bool NATIVE_K = RAW_KV || DIRECT_K;
   constexpr bool GENERAL = FIXED_HEADS == 0 || SCALED;
   constexpr bool PACKED = FIXED_HEADS != 0;
-  constexpr bool compact_raw = RAW_KV && PACKED && HEAD_GROUP == 2;
-  constexpr int buffers = compact_raw ? 2 : NBUF;
   extern __shared__ __align__(128) unsigned char sm[];
   unsigned char* Ks = sm;
-  unsigned char* Vs = sm + buffers * KPAGE_BYTES;
+  unsigned char* Vs = sm + NBUF * KPAGE_BYTES;
 
   const int n_heads = PACKED ? FIXED_HEADS : query_heads;
   const int n_kv_heads = PACKED ? 1 : kv_heads;
@@ -100,7 +98,6 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   const int lp = lane >> 3, lb = (lane >> 2) & 1;
 
   const int warp_row = PACKED ? warp * MW : wq * MW;
-  const bool skip_warp = compact_raw && __shfl_sync(0xffffffffu, q0 + warp_row, 0) >= q_rows;
   const int bp_abs = PACKED ? (q0 + warp_row) / (PACKED ? FIXED_HEADS : 1) + kv_len - q_len : base_pos + wq * MW;
   const int hi_abs = min(PACKED ? (q0 + warp_row + MW - 1) / (PACKED ? FIXED_HEADS : 1) + kv_len - q_len : bp_abs + MW - 1, kv_len - 1);
 
@@ -111,7 +108,7 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
   const int sl = SPLIT ? (int)blockIdx.z : 0;
   int p_lo = 0, p_hi = last_page;
   if (SPLIT) {
-    const int pps = (n_pages + nsplit - 1) / nsplit;
+    const int pps = max(min(n_pages, 16), (n_pages + nsplit - 1) / nsplit);
     p_lo = (split_offset + sl) * pps;
     p_hi = min(p_lo + pps - 1, last_page);
   }
@@ -259,9 +256,6 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     ll[1] *= (f1);                                                                      \
   } while (0)
 
-  if constexpr (compact_raw) {
-    if (npg >= 0) STAGE(0, 0);
-  } else {
 #if SP2E
 
   if (npg >= 0) {
@@ -283,15 +277,9 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
 #else
   if (npg >= 0) STAGE(0, 0);
 #endif
-  }
-  constexpr int page_step = PGSTEP2 && !compact_raw ? 2 : 1;
-  constexpr int split_step = PGU2 && !compact_raw ? 2 : 1;
+  constexpr int page_step = PGSTEP2 ? 2 : 1;
+  constexpr int split_step = PGU2 ? 2 : 1;
   for (int pp = 0; pp <= npg; pp += page_step) {
-    if constexpr (compact_raw) {
-      cp_wait<0>();
-      __syncthreads();
-      if (pp < npg) STAGE((pp + 1) & 1, pp + 1);
-    } else {
 #if SP2E
     if ((pp & 1) == 0) {
       cp_wait<0>();
@@ -336,14 +324,13 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     }
     __syncthreads();
 #endif
-    }
 
 #pragma unroll
     for (int _sp = 0; _sp < split_step; ++_sp) {
       const int pg = pp + _sp;
-      if (pg > npg || skip_warp) continue;
-    const unsigned char* Kb = Ks + (pg & (buffers - 1)) * KPAGE_BYTES;
-    const unsigned char* Vb = Vs + (pg & (buffers - 1)) * VPAGE_BYTES;
+      if (pg > npg) continue;
+    const unsigned char* Kb = Ks + (pg & (NBUF - 1)) * KPAGE_BYTES;
+    const unsigned char* Vb = Vs + (pg & (NBUF - 1)) * VPAGE_BYTES;
     const u32 key_block = NATIVE_K ? static_cast<u32>(__cvta_generic_to_shared(Kb) >> 4) :
         static_cast<u32>(reinterpret_cast<uintptr_t>(Kb) / 16);
     const u32 value_block = static_cast<u32>(reinterpret_cast<uintptr_t>(Vb) / 16);
@@ -605,7 +592,7 @@ __global__ __launch_bounds__(HEAD_GROUP * 64, HEAD_GROUP > 4 ? 1 : 2) void atrex
     }
     }
 #if !ONEB
-    if constexpr (!compact_raw) __syncthreads();
+    __syncthreads();
 #endif
   }
 #undef STAGE
@@ -735,8 +722,7 @@ void launch_attn_head_group(torch::Tensor q, torch::Tensor k_fp8, torch::Tensor 
   const int launch_nblk = FIXED_HEADS ? (nblk > 0 ? std::min((int)nblk, packed_nblk) : packed_nblk) :
       (nblk > 0 ? (int)nblk : (n_tok + MQ - 1) / MQ);
   const int head_groups = FIXED_HEADS ? 1 : query_heads / HEAD_GROUP;
-  constexpr int buffers = (RAW_KV && (FIXED_HEADS != 0) && HEAD_GROUP == 2) ? 2 : NBUF;
-  constexpr int smem = buffers * (KPAGE_BYTES + VPAGE_BYTES);
+  constexpr int smem = NBUF * (KPAGE_BYTES + VPAGE_BYTES);
   static bool once = false;
   if (!once) {
     cudaFuncSetAttribute(atrex_ppu_attn_general<0, GROUPED, 4, HEAD_GROUP, FIXED_HEADS, SCALED, LINEAR_AIU, RAW_KV, DIRECT_K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -860,7 +846,7 @@ void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                     torch::Tensor block_table, torch::Tensor cu_q, torch::Tensor seq_lens,
                     torch::Tensor out, torch::Tensor partial, int64_t nblk, int64_t nsplit,
                     int64_t kv_heads, torch::Tensor descales, double softmax_scale,
-                    bool compact, int64_t split_offset = 0, int64_t grid_splits = 0) {
+                    int64_t split_offset = 0, int64_t grid_splits = 0) {
   TORCH_CHECK(((reinterpret_cast<uintptr_t>(k.data_ptr()) |
                 static_cast<uintptr_t>(k.stride(0)) |
                 static_cast<uintptr_t>(k.stride(1)) |
@@ -870,7 +856,7 @@ void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                 static_cast<uintptr_t>(v.stride(1)) |
                 static_cast<uintptr_t>(v.stride(2))) & 127) == 0,
               "direct-KV requires 128-byte-aligned key and value pages and strides");
-  torch::Tensor order = compact ? torch::Tensor() : build_lpt_request_order(cu_q, seq_lens, 0);
+  torch::Tensor order = build_lpt_request_order(cu_q, seq_lens, 0);
   const RawPrefillCache raw{
       block_table.data_ptr<int>(),
       k.stride(0), k.stride(1), k.stride(2),
@@ -881,12 +867,10 @@ void attn_direct_kv(torch::Tensor q, torch::Tensor k, torch::Tensor v,
       order.defined() ? order.data_ptr<int>() : nullptr,
   };
   const int group = q.size(1) / kv_heads;
-  if (q.size(1) == 6 && kv_heads == 1) {
-    const auto launch = compact ? launch_attn_head_group<2, 6, true, false, true> :
-                                  launch_attn_head_group<4, 6, true, false, true>;
-    launch(q, k, v, descales, descales, cu_q, seq_lens,
-           out, partial, 0, compact ? 0 : nblk, nsplit, kv_heads, descales, softmax_scale, raw, split_offset, grid_splits);
-  } else if (group % 4 == 0)
+  if (q.size(1) == 6 && kv_heads == 1)
+    launch_attn_head_group<4, 6, true, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
+        out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw, split_offset, grid_splits);
+  else if (group % 4 == 0)
     launch_attn_head_group<4, 0, false, false, true>(q, k, v, descales, descales, cu_q, seq_lens,
         out, partial, 0, nblk, nsplit, kv_heads, descales, softmax_scale, raw, split_offset, grid_splits);
   else if (group % 6 == 0)

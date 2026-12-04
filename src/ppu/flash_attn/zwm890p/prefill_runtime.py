@@ -41,11 +41,11 @@ _PREP_WORKSPACE_BYTES = int(os.environ.get("ATREX_PPU_PREFILL_WORKSPACE_BYTES", 
 # single FP32 accumulator via combine_accum.
 _PARTIAL_WORKSPACE_BYTES = int(os.environ.get("ATREX_PPU_PREFILL_PARTIAL_BYTES", 1024**3))
 
-# Maximum 64-token KV pages per MMA_PV accumulation chain (64 pages = 4,096
-# tokens default). Bounding chain length prevents narrow-mantissa RTZ magnitude
-# drift on long-context KV (16K-128K+) without spilling inner-loop VRegs.
-# Set to 0 to disable precision-driven splitting for diagnostics.
-_MAX_CHAIN_PAGES = int(os.environ.get("ATREX_PPU_PREFILL_MAX_CHAIN_PAGES", "64"))
+# Optional maximum 64-token KV pages per MMA_PV accumulation chain (0 = disabled
+# by default to preserve migration latency and <=2 GiB scratch budgets; set e.g.
+# ATREX_PPU_PREFILL_MAX_CHAIN_PAGES=64 to cap each chain at 4,096 tokens on
+# long-context KV deployments that need bounded RTZ drift).
+_MAX_CHAIN_PAGES = int(os.environ.get("ATREX_PPU_PREFILL_MAX_CHAIN_PAGES", "0"))
 
 
 def _head_group(query_heads, kv_heads):
@@ -271,7 +271,7 @@ def forward(
             lambda extra: extension.attn_direct_kv(
                 q, k, v, page_table, cu_seqlens_q, seqused_k, out,
                 partial, full_blocks, num_splits, kv_heads, descales, scale_value,
-                False, *extra,
+                *extra,
             ),
             cu_seqlens_q,
         )
