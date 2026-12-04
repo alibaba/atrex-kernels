@@ -440,6 +440,20 @@ typedef unsigned short u16;
 #define KPAGE_BYTES 16384  // 64 kv x 256 d, e4m3, swizzled
 #define VPAGE_BYTES 16384  // 256 d x 64 kv, E4M3 bytes, swizzled
 
+struct RawPrefillCache {
+  const int* table = nullptr;
+  int64_t k_block_stride = 0;
+  int64_t k_row_stride = 0;
+  int64_t k_head_stride = 0;
+  int64_t v_block_stride = 0;
+  int64_t v_row_stride = 0;
+  int64_t v_head_stride = 0;
+  int table_stride = 0;
+  unsigned int block_count = 0;
+  int subpages = 1;
+  const int* request_order = nullptr;
+};
+
 // Copy the packed page bytes to shared without changing the fragment layout.
 static __device__ __forceinline__ void aiu_stage_packed_page(
     unsigned char* destination, const unsigned char* source) {

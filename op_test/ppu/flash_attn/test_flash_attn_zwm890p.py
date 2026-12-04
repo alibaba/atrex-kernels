@@ -186,9 +186,7 @@ def test_prep_kv_bit_exact_and_graph_lengths(kv_heads, page_size):
             value_bits[physical, length % page_size:].fill_(0x7f)
     case["k"].view(torch.uint8).copy_(key_bits.to("cuda"))
     case["v"].view(torch.uint8).copy_(value_bits.to("cuda"))
-    key_view, virtual_stride, subpages = runtime._page_view(case["k"])
-    value_view = runtime._page_view(case["v"])[0]
-    remapped = runtime._remap_block_table(case["block_table"], virtual_stride, subpages)
+    subpages = page_size // 64
     max_pages = 8
     packed_key = torch.full((len(lengths) * kv_heads * max_pages * 16384,), 0xa5,
                             dtype=torch.uint8, device="cuda")
@@ -196,7 +194,7 @@ def test_prep_kv_bit_exact_and_graph_lengths(kv_heads, page_size):
     key_scale = torch.empty(len(lengths) * kv_heads * max_pages, device="cuda")
     value_max = torch.empty(len(lengths) * kv_heads * 256, device="cuda")
     native = runtime._launch.build(case["q"].device)
-    invoke = partial(native.prep_kv, key_view, value_view, remapped, case["seqused_k"],
+    invoke = partial(native.prep_kv, case["k"], case["v"], case["block_table"], case["seqused_k"],
                      packed_key, packed_value, key_scale, value_max, max_pages)
     invoke()
     graph = torch.cuda.CUDAGraph()
@@ -301,6 +299,7 @@ def test_prefill_above_workspace_budget_uses_zero_workspace_direct_kv(heads, sca
         prep_v_direct_k=unexpected,
         attn_direct_kv=attn_direct_kv,
         combine=extension.combine,
+        combine_accum=extension.combine_accum,
     ))
     _check(case, splits=splits)
     assert calls == [splits]
@@ -478,9 +477,17 @@ def test_unsupported_page_size(page_size):
 def test_unsupported_row_stride():
     from atrex import flash_attn_varlen_func
 
+    # 16B-aligned strided KV layouts (e.g. RFC #42082 / padded rows) are supported.
     case = build_case(64, [4, 2], [257, 513], layout="strided")
     case["fa_version"] = 2
-    with pytest.raises(NotImplementedError, match="contiguous rows"):
+    _check(case)
+
+    # Non-16B-aligned KV strides must still fail fast.
+    num_blocks, block_size, hkv, head_dim = case["k"].shape
+    bad_k = torch.empty((num_blocks, block_size, hkv, head_dim + 8),
+                        dtype=case["k"].dtype, device=case["k"].device)
+    case["k"] = bad_k[:, :, :, :head_dim]
+    with pytest.raises(NotImplementedError, match="16-byte aligned"):
         flash_attn_varlen_func(**case)
 
 
@@ -1034,18 +1041,20 @@ def test_q512_short_prefix_prefill_paged_keys():
     _check(case, graph=True)
 
 
-@pytest.mark.parametrize("q_lens,heads,splits", [
-    ([128], (8, 1), 10),
-    ([256], (8, 1), 10),
-    ([508], (8, 1), 3),
-    ([512], (8, 1), 3),
-    ([1024], (8, 1), 1),
-    ([128], (32, 2), 12),
-    ([256], (32, 2), 12),
-    ([128] * 8, (8, 1), 6),
-    ([512, 73, 73, 73, 73, 73, 73, 74], (8, 1), 1),
+@pytest.mark.parametrize("q_lens,heads", [
+    ([128], (8, 1)),
+    ([256], (8, 1)),
+    ([508], (8, 1)),
+    ([512], (8, 1)),
+    ([1024], (8, 1)),
+    ([128], (32, 2)),
+    ([256], (32, 2)),
+    ([128] * 8, (8, 1)),
+    ([512, 73, 73, 73, 73, 73, 73, 74], (8, 1)),
+    ([256], (16, 1)),
+    ([128], (12, 2)),
 ])
-def test_short_prefill_direct_key_split_policy(q_lens, heads, splits, monkeypatch):
+def test_short_prefill_direct_key_split_policy(q_lens, heads, monkeypatch):
     from types import SimpleNamespace
 
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
@@ -1059,20 +1068,33 @@ def test_short_prefill_direct_key_split_policy(q_lens, heads, splits, monkeypatc
     table = case["block_table"]
     pages = (case["max_seqlen_k"] + 63) // 64
     case["block_table"] = torch.nn.functional.pad(table, (0, pages - table.shape[1]))
+    expected_splits = prefill_runtime._default_splits(
+        case["q"].shape[0], len(q_lens), max(q_lens), case["max_seqlen_k"],
+        query_heads=heads[0], kv_heads=heads[1],
+        compute_units=prefill_runtime._compute_units(case["q"].device),
+    )
     extension = prefill_runtime._extension(case["q"].device)
     dispatched = []
 
     def attn_direct_k(*args):
-        dispatched.append(args[-1])
+        dispatched.append(args[10])
         return extension.attn_direct_k(*args)
+
+    def attn_general_direct_k(*args):
+        dispatched.append(args[10])
+        return extension.attn_general_direct_k(*args)
 
     monkeypatch.setattr(prefill_runtime, "_extension", lambda _device: SimpleNamespace(
         attn_direct_k=attn_direct_k,
+        attn_general_direct_k=attn_general_direct_k,
         prep_v_direct_k=extension.prep_v_direct_k,
         combine=extension.combine,
+        combine_accum=extension.combine_accum,
     ))
     _check(case, graph=True)
-    assert dispatched and set(dispatched) == {splits}
+    assert dispatched and set(dispatched) == {expected_splits}
+    if prefill_runtime._MAX_CHAIN_PAGES > 0:
+        assert expected_splits >= (pages + prefill_runtime._MAX_CHAIN_PAGES - 1) // prefill_runtime._MAX_CHAIN_PAGES
 
 
 @pytest.mark.parametrize("query", [1, 4])
@@ -1128,22 +1150,27 @@ def test_air_q1_graph_moves_long_kv_request():
     torch.testing.assert_close(out.float(), expected, atol=.03, rtol=.05)
 
 
-@pytest.mark.parametrize("batch,query,splits", [
-    (1, 32, 12), (1, 88, 12), (1, 128, 12), (1, 512, 3),
-    (8, 64, 2), (8, 88, 2), (8, 96, 2), (8, 128, 3), (16, 128, 3),
+@pytest.mark.parametrize("batch,query", [
+    (1, 32), (1, 88), (1, 128), (1, 512),
+    (8, 64), (8, 88), (8, 96), (8, 128), (16, 128),
 ])
-def test_air_short_prefill_auto_split(batch, query, splits, monkeypatch):
+def test_air_short_prefill_auto_split(batch, query, monkeypatch):
     from types import SimpleNamespace
 
     from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
 
     length = 16 * 1024 + query
     case = build_case(64, [query] * batch, [length] * batch, hq=6, hkv=1)
+    expected_splits = prefill_runtime._default_splits(
+        case["q"].shape[0], batch, query, length,
+        query_heads=6, kv_heads=1,
+        compute_units=prefill_runtime._compute_units(case["q"].device),
+    )
     extension = prefill_runtime._extension(case["q"].device)
     dispatched = []
 
     def attn_general_direct_k(*args):
-        dispatched.append(args[-4])
+        dispatched.append(args[10])
         return extension.attn_general_direct_k(*args)
 
     def attn_direct_kv(*args):
@@ -1155,9 +1182,13 @@ def test_air_short_prefill_auto_split(batch, query, splits, monkeypatch):
         attn_direct_kv=attn_direct_kv,
         prep_v_direct_k=extension.prep_v_direct_k,
         combine=extension.combine,
+        combine_accum=extension.combine_accum,
     ))
     _check(case, graph=True)
-    assert dispatched and set(dispatched) == {splits}
+    assert dispatched and set(dispatched) == {expected_splits}
+    if prefill_runtime._MAX_CHAIN_PAGES > 0:
+        pages = (length + 63) // 64
+        assert expected_splits >= (pages + prefill_runtime._MAX_CHAIN_PAGES - 1) // prefill_runtime._MAX_CHAIN_PAGES
 
 
 @pytest.mark.parametrize("batch,query,heads,bounded,prefix_k", [
@@ -1220,7 +1251,7 @@ def test_air_short_prefill_paged_uneven_prefix_and_value_tail():
     _check(case, graph=True)
     assert prefill_runtime._default_splits(
         8 * 512, 8, 512, 64 * 1024 + 512, query_heads=6, kv_heads=1, page_size=64
-    ) == 2
+    ) >= 17
 
 
 def test_q16_prefill_preserves_eight_byte_aligned_query():
@@ -1396,6 +1427,7 @@ def test_long_prefill_direct_key_and_zero_workspace_transition(monkeypatch):
         attn_direct_kv=attn_direct_kv,
         prep_v_direct_k=extension.prep_v_direct_k,
         combine=extension.combine,
+        combine_accum=extension.combine_accum,
     ))
     monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 12 * 1024 * 1024)
     actual_dk = flash_attn_varlen_func(**case)
@@ -1460,3 +1492,77 @@ def test_generalized_model_gqa_and_page_configs(heads, page_size, q_lens):
     case = build_case(page_size, q_lens, kv_lens, hq=heads[0], hkv=heads[1])
     assert can_use_flash_attn_varlen_func(**case)
     _check(case, graph=True)
+
+
+@pytest.mark.parametrize("layout", ["rfc42082_row512", "hnd", "padded_row272"])
+@pytest.mark.parametrize("heads,page_size", [((8, 1), 64), ((32, 2), 128), ((12, 2), 64)])
+def test_prefill_generalized_kv_layouts_rfc42082_hnd_and_padded_strides(layout, heads, page_size):
+    from atrex import can_use_flash_attn_varlen_func
+
+    case = build_case(page_size, [65, 33], [513, 1029], hq=heads[0], hkv=heads[1])
+    num_blocks, block_size, hkv, head_dim = case["k"].shape
+    k_src, v_src = case["k"].contiguous(), case["v"].contiguous()
+    if layout == "rfc42082_row512":
+        buf = torch.empty((num_blocks, hkv, block_size, 2 * head_dim),
+                          dtype=k_src.dtype, device=k_src.device)
+        buf[:, :, :, :head_dim].copy_(k_src.permute(0, 2, 1, 3))
+        buf[:, :, :, head_dim:].copy_(v_src.permute(0, 2, 1, 3))
+        case["k"] = buf[:, :, :, :head_dim].permute(0, 2, 1, 3)
+        case["v"] = buf[:, :, :, head_dim:].permute(0, 2, 1, 3)
+    elif layout == "hnd":
+        k_buf = k_src.permute(0, 2, 1, 3).contiguous()
+        v_buf = v_src.permute(0, 2, 1, 3).contiguous()
+        case["k"] = k_buf.permute(0, 2, 1, 3)
+        case["v"] = v_buf.permute(0, 2, 1, 3)
+    else:
+        k_buf = torch.empty((num_blocks, hkv, block_size, head_dim + 16),
+                            dtype=k_src.dtype, device=k_src.device)
+        v_buf = torch.empty_like(k_buf)
+        k_buf[:, :, :, :head_dim].copy_(k_src.permute(0, 2, 1, 3))
+        v_buf[:, :, :, :head_dim].copy_(v_src.permute(0, 2, 1, 3))
+        case["k"] = k_buf[:, :, :, :head_dim].permute(0, 2, 1, 3)
+        case["v"] = v_buf[:, :, :, :head_dim].permute(0, 2, 1, 3)
+    assert can_use_flash_attn_varlen_func(**case)
+    _check(case, graph=True)
+
+
+@pytest.mark.parametrize("mode", ["direct_k", "direct_kv", "sliced_direct_k", "prep_kv_pad272"])
+def test_prefill_bounded_partial_multi_wave_and_graph_padding(mode, monkeypatch):
+    from atrex import flash_attn_varlen_func
+    from atrex.src.ppu.flash_attn.zwm890p import prefill_runtime
+
+    case = build_case(64, [64, 64, 64, 64], [1024, 1024, 1024, 1024], hq=8, hkv=1)
+    if mode == "prep_kv_pad272":
+        num_blocks, block_size, hkv, head_dim = case["k"].shape
+        k_buf = torch.empty((num_blocks, hkv, block_size, head_dim + 16),
+                            dtype=case["k"].dtype, device=case["k"].device)
+        v_buf = torch.empty_like(k_buf)
+        k_buf[:, :, :, :head_dim].copy_(case["k"].permute(0, 2, 1, 3))
+        v_buf[:, :, :, :head_dim].copy_(case["v"].permute(0, 2, 1, 3))
+        case["k"] = k_buf[:, :, :, :head_dim].permute(0, 2, 1, 3)
+        case["v"] = v_buf[:, :, :, :head_dim].permute(0, 2, 1, 3)
+
+    single_wave = flash_attn_varlen_func(**case, num_splits=8)
+    single_split_bytes = case["q"].shape[0] * case["q"].shape[1] * 272 * 4
+    monkeypatch.setattr(prefill_runtime, "_PARTIAL_WORKSPACE_BYTES", 3 * single_split_bytes)
+    if mode == "direct_kv":
+        monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 1024)
+    elif mode == "sliced_direct_k":
+        req_v_bytes = 1 * ((case["max_seqlen_k"] + 63) // 64) * 16384
+        monkeypatch.setattr(prefill_runtime, "_PREP_WORKSPACE_BYTES", 2 * req_v_bytes)
+
+    multi_wave = flash_attn_varlen_func(**case, num_splits=8)
+    torch.testing.assert_close(multi_wave.float(), single_wave.float(), atol=1e-3, rtol=1e-3)
+
+    out = torch.empty_like(multi_wave)
+    flash_attn_varlen_func(**case, out=out, num_splits=8)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flash_attn_varlen_func(**case, out=out, num_splits=8)
+    case["cu_seqlens_q"].add_(1)
+    case["cu_seqlens_q"][-1].sub_(2)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert out[[0, -1]].count_nonzero().item() == 0
+    assert torch.isfinite(out[1:-1]).all()

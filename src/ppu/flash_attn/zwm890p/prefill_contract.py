@@ -25,20 +25,16 @@ def validate(call):
         raise NotImplementedError("PPU prefill requires Q heads to be a positive multiple of KV heads")
     if k.shape[1] < 64 or k.shape[1] % 64:
         raise NotImplementedError("PPU prep_kv requires page_size to be a multiple of 64")
-    block_elements = k.shape[1] * k.shape[2] * k.shape[3]
-    layouts = []
     for tensor in (k, v):
-        if any(stride <= 0 for stride in tensor.stride()):
+        block_stride, row_stride, head_stride, dim_stride = tensor.stride()
+        if min(block_stride, row_stride, head_stride, dim_stride) <= 0:
             raise ValueError("PPU KV requires positive strides")
-        if tuple(tensor.stride()[1:]) != (kv_heads * 256, 256, 1):
-            raise NotImplementedError("PPU prep_kv requires contiguous rows within each block")
-        if tensor.stride(0) % block_elements:
-            raise NotImplementedError("PPU prep_kv requires an integral block stride")
+        if dim_stride != 1:
+            raise NotImplementedError("PPU prep_kv requires contiguous head_dim rows")
+        if (block_stride | row_stride | head_stride) % 16:
+            raise NotImplementedError("PPU prep_kv requires 16-byte aligned KV strides")
         if tensor.numel() and tensor.data_ptr() % 16:
             raise ValueError("PPU prep_kv requires 16-byte aligned cache pointers")
-        layouts.append(tensor.stride(0) // block_elements)
-    if layouts[0] != layouts[1]:
-        raise NotImplementedError("PPU prep_kv requires matching K/V block layouts")
     if not call["causal"] or call["window_size"] not in (None, (-1, -1), [-1, -1]):
         raise NotImplementedError("PPU attention supports causal full-window attention")
     if call["softcap"] or call["s_aux"] is not None:
